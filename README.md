@@ -6,7 +6,7 @@ Une scène synthwave façon Commodore 64, refaite à partir d'une image vue en l
 
 Les versions, avec un dossier par machine ancienne dans `platforms/` :
 
-- `src/` : C++ et SDL3. `cmake -B build && cmake --build build`, puis `./build/synthwave`
+- `cpp-sdl/` : C++ et SDL3. `cmake -S cpp-sdl -B cpp-sdl/build && cmake --build cpp-sdl/build`, puis `./cpp-sdl/build/synthwave`
 - `web/` : three.js, un seul fichier. Ouvrir `web/index.html`
 - `platforms/c64/` : assembleur 6502, pour un C64 PAL. `x64sc -autostart platforms/c64/synthwave.prg` dans VICE
 
