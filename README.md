@@ -10,5 +10,6 @@ Les versions, avec un dossier par machine ancienne dans `platforms/` :
 - `web/` : three.js, un seul fichier. Ouvrir `web/index.html`
 - `platforms/c64/` : assembleur 6502, pour un C64 PAL. `x64sc -autostart platforms/c64/synthwave.prg` dans VICE
 - `platforms/pc286/` : assembleur 286, pour un PC sous DOS avec VGA et AdLib. `make -C platforms/pc286 run` avec DOSBox-X
+- `platforms/atari-ste/` : assembleur 68000, pour un Atari 1040 STE. `make -C platforms/atari-ste run` avec Hatari
 
-Pour reconstruire : `make -C platforms/c64` avec `ltk` et `64tass`, `make -C platforms/pc286` avec `ltk` et `nasm`.
+Pour reconstruire : `make -C platforms/c64` avec `ltk` et `64tass`, `make -C platforms/pc286` avec `ltk` et `nasm`, `make -C platforms/atari-ste` avec `ltk` et `vasm`.
