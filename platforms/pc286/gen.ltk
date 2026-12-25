@@ -1,0 +1,146 @@
+# Prepares the data of the DOS program: the picture, the waves, the tune. Writes build/data.inc for nasm.
+# Same scene as ../c64, drawn with the colors of the web version.
+# Usage: ltk gen.ltk <folder of this file>
+DIR = args()[0]
+OUT = DIR + "/build"
+mkdir(OUT)
+PI = pi(); TAU = 2 * PI
+text = ""
+fn put(name, list) {
+    global text
+    text += name + ":\n"
+    for i in range(0, len(list), 32) { text += " db " + join([str(v) for v in list[i:i + 32]], ",") + "\n" }
+}
+
+# ---- Colors, one letter per line of the screen -------------------------------------------------------------
+
+INK = {".": 0, "W": 1, "b": 2, "p": 3, "k": 4, "Y": 5, "r": 6}
+RGB = [0x000000, 0xFFFFFF, 0x4337FF, 0xBB47F0, 0xEC84AC, 0xFFFF43, 0xB34370, 0]
+SKY = "b...b...b.b.b.b.bbb.bbb.bbbbbbbbbbbbbbbbbbbbbbbb" + "pbbbpbbbpbpbpbpbpppbppppppppppppppppppppkpppkpkpkpkp" + "kkkkkkkkkkkkYkYkYYY"
+SUN = "WWYWYWYYYYYYYYYYYYYYYYYYYYYYYY" + "kYkYkYkYkkkYkkkkkkkkkkkk" + "rkkkrrrrrrrrrrrrrrrrrrrrrrr"
+WATER = "Wkkkpkpkpppppppppppppp" + "bpppbbppp" + "b.bbbbbbb...b"
+GLINT = [0, 0, 0, 38, 37, 0, 46, 0, 0, 54, 24, 24, 48, 0, 0, 34, 34, 0, 0, 0, 0, 0, 0, 30, 0, 0, 0, 0, 22, 0, 22]
+TOP = 9            # row of the first letter of SKY
+SUN_TOP = 46
+SEA = 128          # the horizon
+SUN_INK = 16       # each row of the sun has its own color, so that the stripes only change the palette
+STAR_INK = 8
+
+# Dark stripes that slide down across the sun, 32 steps: first and last + 1 line of each, from the top of the sun.
+STRIPE = [87, 96, 107, 119, 133, 147, 161]; SIZE = [0, 1, 1, 3, 3, 5, 6]
+SUN_ROWS = 81
+from_ = []; to = []
+for i in range(6) {
+    for step in range(32) {
+        t = step / 32; at = STRIPE[i] + (STRIPE[i + 1] - STRIPE[i]) * t; size = SIZE[i] + (SIZE[i + 1] - SIZE[i]) * t
+        rows = [r - 72 for r in range(72, 153) if abs(r - at) < size / 2]
+        from_.append(len(rows) ? rows[0] : 0); to.append(len(rows) ? rows[-1] + 1 : 0)
+    }
+}
+
+# ---- The picture --------------------------------------------------------------------------------------------
+
+sil = [[int(c, 16) for c in chars(r)] for r in split(trim(read(DIR + "/../c64/silhouette.txt")), "\n")]
+fn dark(x, y) = y >= 68 and sil[y - 68][x // 4] // [8, 4, 2, 1][x % 4] % 2 == 1
+fn sunny(x, y) {
+    r = y + 26
+    if r < 72 or r >= 153 { return false }
+    half = round(sqrt(max(0, 72.3 ** 2 - (r - 143.5) ** 2)))
+    return x >= 160 - half and x < 160 + half
+}
+STARS = [[14, 3], [39, 12], [58, 29], [77, 6], [95, 20], [118, 34], [131, 9], [154, 2], [169, 24], [183, 14], [205, 5], [214, 31], [233, 18], [246, 2],
+         [262, 27], [279, 10], [297, 21], [309, 4], [27, 41], [70, 46], [290, 43], [251, 49], [8, 25], [146, 33]]
+picture = []
+for y in range(SEA) {
+    i = y - TOP; back = i >= 0 and i < len(SKY) ? INK[SKY[i]] : 0
+    for x in range(320) { picture.append(dark(x, y) ? 0 : sunny(x, y) ? SUN_INK + y - SUN_TOP : back) }
+}
+for i, s in enumerate(STARS) { for x in range(2) { picture[s[1] * 320 + s[0] + x] = STAR_INK + i % 4 } }
+CELL_X = 0.93; CELL_Z = 1.86; EYE = 1.6; FOCAL = 250
+for y in range(72) {
+    row = [y < len(WATER) ? INK[WATER[y]] : 0] * 320
+    if y < len(GLINT) and GLINT[y] { for x in range(160 - GLINT[y], 160 + GLINT[y]) { row[x] = 5 } }
+    if y > 12 {
+        for k in range(-90, 91) {
+            slope = k * CELL_X / EYE; x = 160 + slope * y; wide = max(2, abs(slope))
+            for at in range(max(0, round(x - wide / 2)), min(320, round(x + wide / 2))) { row[at] = abs(at - 160) < 44 ? (y < 31 ? 5 : 4) : y > 65 ? 4 : 3 }
+        }
+    }
+    picture += row
+}
+runs = []; i = 0
+while i < len(picture) { n = 1; while n < 255 and i + n < len(picture) and picture[i + n] == picture[i] { n += 1 }; runs += [n, picture[i]]; i += n }
+put("picture", runs)
+
+# ---- Waves -------------------------------------------------------------------------------------------------
+# Where the lines across the grid are on the screen, every 16 pixels, for 192 pictures that loop. The grid comes one
+# cell closer every 12 pictures. Three waves: direction, share of the height, times they repeat in the loop.
+
+FRAMES = 192; LINES = 7; NEAR = 4.1; STEEP = 3; STEP = 12; SPLIT = 40
+WAVES = [[0.05, 0.2, 0.4, 1], [0.13, 0.37, 0.35, 3], [-0.36, 0.56, 0.25, 4]]
+SWELL = 0.27 * EYE
+fn height(x, z, f) {
+    sum_ = 0
+    for w in WAVES { sum_ += w[2] * sin(w[0] * x + w[1] * z + TAU * w[3] * f / FRAMES) }
+    return sum_ * SWELL
+}
+waves = []; first = []; last = []; near = []; steepest = 0
+for f in range(FRAMES) {
+    rows = []; nearer = [999] * 21
+    for n in range(LINES) {
+        z = NEAR + (n + 1 - f % STEP / STEP) * CELL_Z; line = []
+        for i in range(21) {
+            y = (EYE - height((i * 16 - 160) * z / FOCAL, z, f)) * FOCAL / z
+            y = min(y, nearer[i]); nearer[i] = y      # a crest hides what is behind it
+            line.append(min(74, max(16, int(floor(y + 0.5)))))
+        }
+        for i in range(20) { steepest = max(steepest, abs(line[i + 1] - line[i])) }
+        rows.append(line)
+    }
+    for i in range(21) { for n in range(LINES) { waves.append(rows[n][i]) } }
+    near.append([n for n in range(LINES) if min(rows[n]) < 72][0])
+    first.append([n for n in range(LINES) if min(rows[n]) < SPLIT][0]); last.append([n for n in range(LINES) if max(rows[n]) >= SPLIT][-1])
+}
+print("steepest line:", steepest, "rows per 16 pixels")
+assert(steepest <= STEEP, "too steep")
+
+# Reflections of the sun on the ripples near us. One byte per row of pixels: half width, and side it leans to.
+FIRST_RIPPLE = 31; RIPPLE = CELL_X
+wideOf = [20 + (i * 37 + 11) % 15 for i in range(32)]; leanOf = [(i * 7 + i // 3) % 4 for i in range(32)]
+ripples = []
+for f in range(FRAMES) {
+    for y in range(FIRST_RIPPLE, 72) {
+        flat = FOCAL * EYE / y; z = flat; before = flat * (1 - 0.27)
+        for i in range(1, 25) { at = flat * (1 - 0.27 + 0.54 * i / 24); if EYE - y * at / FOCAL - height(0, at, f) <= 0 { z = at; break } }
+        q = z / RIPPLE + f * 2 / STEP; n = int(floor(q + 0.5)); u = (q - n) / 0.27; half = 0
+        if abs(u) < 1 { half = int(round(wideOf[n % 32] * (1 - u * u) ** 0.7)) }
+        ripples.append(half < 5 ? 0 : max(7, half) + 64 * leanOf[n % 32])
+    }
+}
+
+assert(FRAMES % (STEP * 16) == 0, "the ripples must loop too")
+put("waves", waves)
+put("ripples", ripples)
+put("stripeFrom", from_)
+put("stripeTo", to)
+fn rgb(c) = [RGB[c] // 65536 // 4, RGB[c] // 256 % 256 // 4, RGB[c] % 256 // 4]
+all = []
+for c in range(8) { all += rgb(c) }
+put("palette", all)
+a = []; b = []
+for i in range(SUN_ROWS) { a += rgb(INK[SUN[i]]); b += rgb(INK[SKY[SUN_TOP - TOP + i]]) }
+put("sunColor", a)
+put("skyColor", b)
+
+# ---- Tune: where each note is on the AdLib card ----------------------------------------------------------------
+
+low = []; high = []
+for n in range(24, 108) {
+    hz = 440 * 2 ** ((n - 69) / 12); block = 0
+    while hz * 2 ** (20 - block) / 49716 >= 1023 { block += 1 }
+    v = int(round(hz * 2 ** (20 - block) / 49716)); low.append(v % 256); high.append(v // 256 + block * 4)
+}
+put("noteLow", low)
+put("noteHigh", high)
+write(OUT + "/data.inc", text)
+print("picture:", len(runs), "bytes; waves:", len(waves), "bytes; ripples:", len(ripples), "bytes")

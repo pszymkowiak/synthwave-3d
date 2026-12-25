@@ -9,5 +9,6 @@ Les versions, avec un dossier par machine ancienne dans `platforms/` :
 - `cpp-sdl/` : C++ et SDL3. `cmake -S cpp-sdl -B cpp-sdl/build && cmake --build cpp-sdl/build`, puis `./cpp-sdl/build/synthwave`
 - `web/` : three.js, un seul fichier. Ouvrir `web/index.html`
 - `platforms/c64/` : assembleur 6502, pour un C64 PAL. `x64sc -autostart platforms/c64/synthwave.prg` dans VICE
+- `platforms/pc286/` : assembleur 286, pour un PC sous DOS avec VGA et AdLib. `make -C platforms/pc286 run` avec DOSBox-X
 
-Pour reconstruire la version C64 : `make -C platforms/c64`, avec `ltk` et `64tass`.
+Pour reconstruire : `make -C platforms/c64` avec `ltk` et `64tass`, `make -C platforms/pc286` avec `ltk` et `nasm`.
