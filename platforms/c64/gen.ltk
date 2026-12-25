@@ -1,0 +1,345 @@
+# Prepares everything the C64 program does not compute itself: the picture of the sky, the background of the
+# sea, the waves, and the code that changes the colors on each line. Writes build/*.asm for 64tass.
+# Usage: ltk gen.ltk <folder of this file>
+DIR = args()[0]
+OUT = DIR + "/build"
+mkdir(OUT)
+PI = pi(); TAU = 2 * PI
+BIT = [128, 64, 32, 16, 8, 4, 2, 1]
+
+fn bytes(list) {
+    out = []
+    for i in range(0, len(list), 32) { out.append(" .byte " + join([str(v) for v in list[i:i + 32]], ",")) }
+    return join(out, "\n") + "\n"
+}
+
+# ---- Colors, one letter per line of the screen -------------------------------------------------------------
+
+INK = {".": 0, "W": 1, "r": 2, "p": 4, "b": 6, "Y": 7, "k": 10}
+SKY = "b...b...b.b.b.b.bbb.bbb.bbbbbbbbbbbbbbbbbbbbbbbb" + "pbbbpbbbpbpbpbpbpppbppppppppppppppppppppkpppkpkpkpkp" + "kkkkkkkkkkkkYkYkYYY"
+SUN = "WWYWYWYYYYYYYYYYYYYYYYYYYYYYYY" + "kYkYkYkYkkkYkkkkkkkkkkkk" + "rkkkrrrrrrrrrrrrrrrrrrrrrrr"
+WATER = "Wkkkpkpkpppppppppppppp" + "bpppbbppp" + "b.bbbbbbb...b"
+GLINT = [0, 0, 0, 38, 37, 0, 46, 0, 0, 54, 24, 24, 48, 0, 0, 34, 34, 0, 0, 0, 0, 0, 0, 30, 0, 0, 0, 0, 22, 0, 22]
+SKY_LINE = 60      # raster line of the first letter of SKY
+SUN_LINE = 97
+SEA_LINE = 179     # the horizon; the sea fills the 72 lines from there to the bottom
+FIRST_ROW = 51     # raster line of the first row of characters
+
+color = {}
+for i, c in enumerate(chars(SKY)) { color[SKY_LINE + i] = INK[c] }
+for i, c in enumerate(chars(WATER)) { color[SEA_LINE + i] = INK[c] }
+assert(SKY_LINE + len(SKY) == SEA_LINE)
+
+# Dark stripes that slide down across the sun, 32 steps: first and last + 1 line of each, from the top of the sun.
+STRIPE = [87, 96, 107, 119, 133, 147, 161]; SIZE = [0, 1, 1, 3, 3, 5, 6]
+SUN_ROWS = 81
+from_ = []; to = []
+for i in range(6) {
+    for step in range(32) {
+        t = step / 32; at = STRIPE[i] + (STRIPE[i + 1] - STRIPE[i]) * t; size = SIZE[i] + (SIZE[i + 1] - SIZE[i]) * t
+        rows = [r - 72 for r in range(72, 153) if abs(r - at) < size / 2]
+        from_.append(len(rows) ? rows[0] : 0); to.append(len(rows) ? rows[-1] + 1 : 0)
+    }
+}
+
+# ---- The sky: 16 rows of characters ------------------------------------------------------------------------
+
+sil = [[int(c, 16) for c in chars(r)] for r in split(trim(read(DIR + "/silhouette.txt")), "\n")]
+fn dark(x, y) = y >= 68 and sil[y - 68][x // 4] // [8, 4, 2, 1][x % 4] % 2 == 1
+fn sunny(x, y) {
+    r = y + 26
+    if r < 72 or r >= 153 { return false }
+    half = round(sqrt(max(0, 72.3 ** 2 - (r - 143.5) ** 2)))
+    return x >= 160 - half and x < 160 + half
+}
+STARS = [[14, 3], [39, 12], [58, 29], [77, 6], [95, 20], [118, 34], [131, 9], [154, 2], [169, 24], [183, 14], [205, 5], [214, 31], [233, 18], [246, 2],
+         [262, 27], [279, 10], [297, 21], [309, 4], [27, 41], [70, 46], [290, 43], [251, 49], [8, 25], [146, 33]]
+star = {}
+for s in STARS { star[s[1] * 320 + s[0]] = 1; star[s[1] * 320 + s[0] + 1] = 1 }
+
+shapes = {}; font = []; screen = []; paint = []; stars = []
+fn shape(list) {
+    k = join([str(v) for v in list], ",")
+    if not has(shapes, k) { shapes[k] = len(keys(shapes)); for v in list { font.append(v) } }
+    return shapes[k]
+}
+shape([0] * 8)
+for row in range(16) {
+    for col in range(40) {
+        sun = false; black = false; light = false
+        for y in range(row * 8, row * 8 + 8) { for x in range(col * 8, col * 8 + 8) {
+            if sunny(x, y) { sun = true }
+            if dark(x, y) { black = true }
+            if get(star, y * 320 + x, 0) { light = true }
+        } }
+        list = []
+        for y in range(row * 8, row * 8 + 8) {
+            v = 0
+            for x in range(col * 8, col * 8 + 8) {
+                if sun { p = x - x % 2; bit = dark(p, y) or dark(p + 1, y) ? 1 : sunny(p, y) ? x % 2 : 0 }
+                else { bit = black ? (dark(x, y) ? 1 : 0) : get(star, y * 320 + x, 0) }
+                v = v * 2 + bit
+            }
+            list.append(v)
+        }
+        # Colors 8 to 15 turn on the double-width pixels: 1 = the color of the sun, 3 = black.
+        if light and not sun and not black { stars.append(row * 40 + col) }
+        screen.append(shape(list)); paint.append(sun ? 8 : light and not black ? 1 : 0)
+    }
+}
+assert(len(keys(shapes)) <= 256, "too many characters")
+
+# ---- The sea: 9 rows, two character sets --------------------------------------------------------------------
+# Characters go down each column, so that a line of the screen is one step further in memory. Upper part: rows of
+# pixels 0 to 39 and a spare character below; lower part: a spare character above, then rows 40 to 71.
+
+UPPER = [0x4000, 0x5000]; LOWER = [0x4800, 0x5800]
+SPLIT = 40
+for row in range(9) {
+    for col in range(40) {
+        screen.append(row < 5 ? col * 6 + row : col * 5 + row - 4)
+        middle = row < 4 ? col >= 13 and col < 27 : col >= 15 and col < 25
+        paint.append(row < 4 ? (middle ? 7 : 10) : middle or row > 6 ? 10 : 4)
+    }
+}
+CELL_X = 0.93; CELL_Z = 1.86; EYE = 1.6; FOCAL = 250
+sea = [[0] * 40 for y in range(72)]
+fn span(y, a, b) { for x in range(max(0, a), min(320, b)) { bit = BIT[x % 8]; if sea[y][x // 8] // bit % 2 == 0 { sea[y][x // 8] += bit } } }
+for y in range(72) {
+    if y < len(GLINT) and GLINT[y] { span(y, 160 - GLINT[y], 160 + GLINT[y]) }
+    if y > 12 {
+        for k in range(-90, 91) {
+            slope = k * CELL_X / EYE; x = 160 + slope * y; wide = max(2, abs(slope))
+            if y > 31 or abs(x - 160) < 44 { span(y, round(x - wide / 2), round(x + wide / 2)) }
+        }
+    }
+}
+
+# ---- Waves -------------------------------------------------------------------------------------------------
+# Where the lines across the grid are on the screen, every 16 pixels, for 96 pictures that loop. The grid comes one
+# cell closer every 8 pictures. Three waves: direction, share of the height, times they repeat in the loop.
+
+FRAMES = 96; LINES = 7; NEAR = 4.1; STEEP = 3
+WAVES = [[0.05, 0.2, 0.4, 1], [0.13, 0.37, 0.35, 2], [-0.36, 0.56, 0.25, 3]]
+SWELL = 0.27 * EYE
+fn height(x, z, f) {
+    sum_ = 0
+    for w in WAVES { sum_ += w[2] * sin(w[0] * x + w[1] * z + TAU * w[3] * f / FRAMES) }
+    return sum_ * SWELL
+}
+waves = []; first = []; last = []; near = []; steepest = 0
+for f in range(FRAMES) {
+    rows = []; nearer = [999] * 21
+    for n in range(LINES) {
+        z = NEAR + (n + 1 - f % 8 / 8) * CELL_Z; line = []
+        for i in range(21) {
+            y = (EYE - height((i * 16 - 160) * z / FOCAL, z, f)) * FOCAL / z
+            y = min(y, nearer[i]); nearer[i] = y      # a crest hides what is behind it
+            line.append(min(79, max(16, int(floor(y + 0.5)))))
+        }
+        for i in range(20) { steepest = max(steepest, abs(line[i + 1] - line[i])) }
+        rows.append(line)
+    }
+    for i in range(21) { for n in range(LINES) { waves.append(rows[n][i]) } }
+    near.append([n for n in range(LINES) if min(rows[n]) < 72][0])
+    first.append([n for n in range(LINES) if min(rows[n]) < SPLIT][0]); last.append([n for n in range(LINES) if max(rows[n]) >= SPLIT][-1])
+}
+print("steepest line:", steepest, "rows per 16 pixels")
+assert(steepest <= STEEP, "too steep")
+
+# Reflections of the sun on the ripples near us. One byte per row of pixels: half width, and side it leans to.
+FIRST_RIPPLE = 31; RIPPLE = CELL_X
+wideOf = [20 + (i * 37 + 11) % 15 for i in range(24)]; leanOf = [(i * 7 + i // 3) % 4 for i in range(24)]
+ripples = []
+for f in range(FRAMES) {
+    for y in range(FIRST_RIPPLE, 72) {
+        flat = FOCAL * EYE / y; z = flat; before = flat * (1 - 0.27)
+        for i in range(1, 25) { at = flat * (1 - 0.27 + 0.54 * i / 24); if EYE - y * at / FOCAL - height(0, at, f) <= 0 { z = at; break } }
+        q = z / RIPPLE + f / 4; n = int(floor(q + 0.5)); u = (q - n) / 0.27; half = 0
+        if abs(u) < 1 { half = int(round(wideOf[n % 24] * (1 - u * u) ** 0.7)) }
+        ripples.append(half < 5 ? 0 : max(7, half) + 64 * leanOf[n % 24])
+    }
+}
+leftAt = []; leftMask = []; rightAt = []; rightMask = []
+for v in range(256) {
+    half = v % 64; middle = 154 + 4 * (v // 64); a = middle - half; b = middle + half - 1
+    ok = half >= 7 and half <= 34
+    leftAt.append(ok ? (a // 8 - 15) * 2 : 0); leftMask.append(ok ? 256 // 2 ** (a % 8) - 1 : 0)
+    rightAt.append(ok ? (b // 8 - 20) * 2 : 0); rightMask.append(ok ? 256 - 2 ** (7 - b % 8) : 0)
+}
+# Fills a row from its left end to the middle, then from its right end to the middle.
+fn fillCode(name, base, stride, shift, from_, to, table) {
+    next = name + "next"
+    at = |col| "$" + hex(base + col * stride - shift)[2:]
+    out = f'''{name}
+ ldx picture
+ lda rippleLow,x
+ sta {name}A+1
+ lda rippleHigh,x
+ sta {name}A+2
+ ldy #{from_}
+{name}A ldx $ffff,y
+ beq {next}
+ lda leftAt,x
+ ora #{table}
+ sta {name}B+1
+ lda leftMask,x
+{name}B jmp (jumpPage)
+{name}right
+ lda rightAt,x
+ ora #{table + 16}
+ sta {name}C+1
+ lda rightMask,x
+{name}C jmp (jumpPage)
+{next} iny
+ cpy #{to}
+ bne {name}A
+ rts
+'''
+    for side, cols in [["l", range(15, 20)], ["r", range(24, 19, -1)]] {
+        list = [c for c in cols]
+        for i, c in enumerate(list) {
+            out += f"{name}{side}{side == 'l' ? c - 15 : c - 20}\n ora {at(c)},y\n sta {at(c)},y\n"
+            if i < 4 { out += " lda #255\n" }
+            for d in list[i + 1:] { out += f" sta {at(d)},y\n" }
+            out += side == "l" ? f" jmp {name}right\n" : f" jmp {next}\n"
+        }
+    }
+    return out
+}
+
+# ---- Pieces of lines, 16 pixels wide, that go up or down by 0 to 3 rows --------------------------------------
+
+fn pieces(name, next) {
+    out = ""
+    for dy in range(-STEEP, STEEP + 1) {
+        out += f"{name}{dy + STEEP}\n"; at = 0
+        for side in range(2) {
+            masks = {}
+            for x in range(8) { row = int(floor(dy * (side * 8 + x) / 16 + 0.5)); masks[row] += BIT[x] }
+            for row in sort(keys(masks), |r| dy < 0 ? -r : r) {
+                while at != row { out += dy < 0 ? " dey\n" : " iny\n"; at += dy < 0 ? -1 : 1 }
+                out += f" lda #{masks[row]}\n sta ({side ? 'right' : 'left'}),y\n"
+            }
+        }
+        out += f" jmp {next}\n"
+    }
+    return out
+}
+# Where to jump: twice the number of rows, from -6 to 6, is the low byte of the address.
+fn jumps(name, middle) = join([f" .word {name}{i + STEEP}" for i in range(STEEP + 1)], "\n") + "\n" + middle + join([f" .word {name}{i}" for i in range(STEEP)], "\n") + "\n"
+
+# ---- Colors of each line, to the cycle -----------------------------------------------------------------------
+# While the beam draws the sky, the processor changes the colors during the return of the beam. The rest of each
+# line would be lost: it puts the background of the sea back in the hidden picture, for the next drawing.
+
+BLUR = 63          # cycles per line
+fn busy(line) = line % 8 == 3 and line >= 51 and line <= 243      # the video chip stops the processor on these lines
+fn stopped(t) { c = t % BLUR + 1; return c >= 12 and c <= 54 and busy(t // BLUR) }
+# Position after an instruction. R = reads, waits for the video chip; W = writes, does not.
+CYCLES = {"lda#": "RR", "nop": "RR", "bit": "RRR", "sta": "RRRW", "sta,y": "RRRRW", "lda": "RRRR", "jsr": "RRRWWRRRRRRR", "jmp": "RRR"}
+fn after(t, kind) {
+    for c in chars(CYCLES[kind]) {
+        while stopped(t) and (c == "R" or t % BLUR + 1 > 14) { t += 1 }
+        t += 1
+    }
+    return t
+}
+fn left_(t, target) { n = 0; for i in range(t, target) { if not stopped(i) { n += 1 } }; return n }
+fn at_(line, cycle) = line * BLUR + cycle - 1
+
+fn rasterCode(version, start) {
+    shown = version // 2; hidden = 1 - shown; low = version % 2 == 0
+    groups = {}
+    for y in range(low ? SPLIT : 18, low ? 72 : SPLIT) {
+        for col in range(40) {
+            place = low ? LOWER[hidden] + col * 40 + y - 32 : UPPER[hidden] + col * 48 + y
+            v = sea[y][col]
+            if not has(groups, v) { groups[v] = [] }
+            groups[v].append(place)
+        }
+    }
+    todo = []
+    for v in sort(keys(groups)) { for p in groups[v] { todo.append([v, p]) } }
+    out = []; t = start; next = 0; a = -1; done = 0
+    events = []
+    for line in range(SKY_LINE, 224) {
+        e = []
+        now_ = get(color, line, 0); was = get(color, line - 1, 0)
+        if now_ != was { e += [["lda#", f"ldx #{now_}"], ["sta", "stx $d020"], ["sta", "stx $d021"]] }
+        if line >= SUN_LINE and line < SUN_LINE + SUN_ROWS { e += [["lda", f"ldx sun+{line - SUN_LINE}"], ["sta", "stx $d022"]] }
+        if line == SEA_LINE { e += [["lda#", f"ldx #{0xA0 + (UPPER[shown] - 0x4000) // 1024}"], ["sta", "stx $d018"]] }
+        if line == SEA_LINE + 1 { e += [["lda#", "ldx #8"], ["sta", "stx $d016"]] }
+        if line == SEA_LINE + SPLIT { e += [["lda#", f"ldx #{0xA0 + (LOWER[shown] - 0x4000) // 1024}"], ["sta", "stx $d018"]] }
+        if len(e) { events.append([at_(line - 1, 57), e]) }
+    }
+    for target, e in events {
+        rest = left_(t, target)
+        while rest > 0 {
+            options = []
+            if next < len(todo) {
+                v, p = todo[next]
+                if v == a { options = [["sta", f"sta ${hex(p)[2:]}"], ["sta,y", f"sta ${hex(p)[2:]},y"]] } else { options = [["lda#", f"lda #{v}"]] }
+            } else { options = [["jsr", "jsr wait12"]] }
+            options += [["bit", "bit $02"], ["nop", "nop"]]
+            for o in options {
+                rest = left_(after(t, o[0]), target)
+                if after(t, o[0]) <= target and rest != 1 {
+                    if next < len(todo) and o[0] != "bit" and o[0] != "nop" { if o[0] == "lda#" { a = v } else { next += 1 } }
+                    out.append(" " + o[1]); t = after(t, o[0]); break
+                }
+            }
+        }
+        while t < target { t += 1 }
+        for o in e { out.append(" " + o[1]); t = after(t, o[0]) }
+    }
+    out.append(" jmp rasterDone")
+    print(f"version {version}: {len(todo)} bytes to restore, {len(todo) - next} left over")
+    assert(next == len(todo), "not enough time")
+    return f"raster{version}\n" + join(out, "\n") + "\n"
+}
+
+START = at_(int(args()[1]), int(args()[2]))
+for v in range(4) { write(f"{OUT}/raster{v}.asm", rasterCode(v, START)) }
+write(OUT + "/pieces.asm", pieces("up", "upNext") + pieces("low", "lowNext"))
+fills = " .fill 56\n"
+for name in ["ripplesUp0", "ripplesLow0", "ripplesUp1", "ripplesLow1"] {
+    for side in ["l", "r"] { for i in range(8) { fills += f" .word {name}{side}{min(i, 4)}\n" } }
+}
+write(OUT + "/jumps.asm", "jumpPage\nupTable\n" + jumps("up", fills + " .fill 58\n") + "lowTable\n" + jumps("low", " .fill 242\n"))
+write(OUT + "/sun.asm", bytes([INK[c] for c in chars(SUN)[0:SUN_ROWS]]))
+code = ""
+for b in range(2) {
+    code += fillCode(f"ripplesUp{b}", UPPER[b], 48, 0, FIRST_RIPPLE, SPLIT, 64 + b * 64)
+    code += fillCode(f"ripplesLow{b}", LOWER[b], 40, 32, SPLIT, 72, 96 + b * 64)
+}
+write(OUT + "/fill.asm", code)
+write(OUT + "/font.asm", bytes(font))
+write(OUT + "/screen.asm", bytes(screen))
+write(OUT + "/paint.asm", bytes(paint))
+# The reflections at the foot of the sun never change: columns 13 to 26, rows of pixels 0 to 17.
+glints = []
+for c in range(13, 27) { for y in range(18) { glints.append(sea[y][c]) } }
+write(OUT + "/glints.asm", bytes(glints))
+# They fill the holes left in the memory.
+SHARE = [27, 6, 63]
+at = 0
+for i, count in enumerate(SHARE) {
+    write(f"{OUT}/waves{i}.asm", join([f"wave{f}\n" + bytes(waves[f * 147:f * 147 + 147]) for f in range(at, at + count)], ""))
+    at += count
+}
+assert(at == FRAMES)
+write(OUT + "/ripples.asm", bytes(ripples))
+sunColors = [INK[c] for c in chars(SUN)[0:SUN_ROWS]]
+tables = "sunColor\n" + bytes(sunColors) + "skyColor\n" + bytes([color[SUN_LINE + i] for i in range(SUN_ROWS)]) + "stripeFrom\n" + bytes(from_) + "stripeTo\n" + bytes(to)
+tables += "firstLine\n" + bytes(first) + "lastLine\n" + bytes(last) + "nearLine\n" + bytes(near)
+tables += "waveLow\n" + join([f" .byte <wave{f}" for f in range(FRAMES)], "\n") + "\nwaveHigh\n" + join([f" .byte >wave{f}" for f in range(FRAMES)], "\n") + "\n"
+tables += "rippleLow\n" + join([f" .byte <(ripples+{f * 41 - 31})" for f in range(FRAMES)], "\n") + "\nrippleHigh\n" + join([f" .byte >(ripples+{f * 41 - 31})" for f in range(FRAMES)], "\n") + "\n"
+tables += "starLow\n" + join([f" .byte <($d800+{s})" for s in stars], "\n") + "\nstarHigh\n" + join([f" .byte >($d800+{s})" for s in stars], "\n") + "\n" + f"STARS = {len(stars)}\n"
+write(OUT + "/tables.asm", tables)
+write(OUT + "/masks.asm", "leftAt\n" + bytes(leftAt) + "leftMask\n" + bytes(leftMask) + "rightAt\n" + bytes(rightAt) + "rightMask\n" + bytes(rightMask))
+sine = [int(round(127.5 + 127.5 * sin(TAU * i / 256))) for i in range(256)]
+hz = |n| 440 * 2 ** ((n - 69) / 12)
+notes = [int(round(hz(n) * 16777216 / 985248)) for n in range(24, 96)]
+write(OUT + "/sound.asm", "sine\n" + bytes(sine) + "noteLow\n" + bytes([n % 256 for n in notes]) + "noteHigh\n" + bytes([n // 256 for n in notes]))
+print("characters in the sky:", len(keys(shapes)), "- stars:", len(stars))

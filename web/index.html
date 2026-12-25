@@ -1,0 +1,1140 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Synthwave 3D</title>
+<meta name="claude:search" content="Interactive 3D synthwave (retrowave, outrun) scene in chunky Commodore 64 style pixels, made with three.js. Waves roll over a neon grid sea, between islands with palm trees and a sailboat; arrow keys or a finger steer, the mouse looks around. The sun sets, a neon city lights up under the moon, then dawn comes back. Full-screen picture without text or buttons; chiptune music starts at the first click.">
+<style>
+:root{color-scheme:dark}
+body{margin:0;overflow:hidden;background:#000}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab;outline:0;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
+canvas:active{cursor:grabbing}
+</style>
+</head>
+<body>
+<canvas id="view" tabindex="0" aria-label="Synthwave 3D"></canvas>
+<script type="module">
+import * as THREE from 'https://cdnjs.cloudflare.com/ajax/libs/three.js/0.180.0/three.module.min.js';
+
+// How a picture is made: the sky and the water come from one shader; islands and birds are
+// 3D models. All of them write color numbers, not colors, into small pictures. These are stacked,
+// then the palette of the moment turns the numbers into colors.
+
+// ---- Maths -------------------------------------------------------------------------------------
+
+const PI = Math.PI, TAU = 2 * PI;
+const clamp = (v, low, high) => Math.min(high, Math.max(low, v));
+const mix = (a, b, t) => a + (b - a) * t;
+const fract = v => v - Math.floor(v);
+const mod = (v, n) => v - n * Math.floor(v / n);
+const wrapAngle = a => a - TAU * Math.round(a / TAU);
+const smoothstep = (from, to, v) => { const t = clamp((v - from) / (to - from), 0, 1); return t * t * (3 - 2 * t); };
+
+// Same pseudo-random number in [0, 1) every time for the same whole number. The shaders have the same one.
+function hash(n) {
+  let x = Math.imul(n, 0x9E3779B1);
+  x = Math.imul(x ^ (x >>> 15), 0x85EBCA77);
+  x = Math.imul(x ^ (x >>> 13), 0xC2B2AE3D);
+  return ((x ^ (x >>> 16)) & 0xFFFFFF) / 16777216;
+}
+
+const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const mul = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const normalize = v => mul(v, 1 / Math.max(1e-6, Math.hypot(...v)));
+
+// ---- Colors and time of day --------------------------------------------------------------------
+
+const COLORS = ['Black', 'White', 'Blue', 'Purple', 'Pink', 'Yellow', 'DarkRed', 'LightBlue', 'Grey',
+                'GridPink', 'GridPurple',          // like Pink and Purple by day, neon at night
+                'Lamp', 'Cyan', 'Red', 'Orange'];  // lights: do not follow the daylight
+const COLOR = Object.fromEntries(COLORS.map((name, i) => [name, i]));
+const LIGHTS = [0xFFE87A, 0x5CF0FF, 0xFF3B4E, 0xFF9A3C];
+const SUNSET = [0x000000, 0xFFFFFF, 0x4337FF, 0xBB47F0, 0xEC84AC, 0xFFFF43, 0xB34370, 0x9088FF, 0x606060, 0xEC84AC, 0xBB47F0, ...LIGHTS];
+const DUSK = [0x000000, 0xFFF4E0, 0x2A1FB0, 0x8A2BB8, 0xE8587E, 0xFF9A3C, 0x86204E, 0x7A70E8, 0x585068, 0xFF5FB4, 0xB03CF0, ...LIGHTS];
+const NIGHT = [0x000000, 0xE4ECFF, 0x150F55, 0x2A1A86, 0x5A35C4, 0x9A6CFF, 0x2E2468, 0x86A8FF, 0x565C90, 0xFF4FD0, 0x8038FF, ...LIGHTS];
+const DAWN = [0x000000, 0xFFFFFF, 0x3A58E8, 0xA07CF0, 0xFFA69C, 0xFFE890, 0xA04C80, 0xA8C0FF, 0x686C80, 0xFF94C0, 0xA868F0, ...LIGHTS];
+const DAY_LENGTH = 153.6;  // seconds, 64 bars of the tune
+const DAY = [[0, SUNSET], [46, SUNSET], [58, DUSK], [72, NIGHT], [114, NIGHT], [126, DAWN], [142, SUNSET], [DAY_LENGTH, SUNSET]];
+
+const palette = new Float32Array(COLORS.length * 3);
+
+// Fills the palette, and tells where the sun, the moon and the city are.
+function daylight(time) {
+  const t = time % DAY_LENGTH;
+  const i = Math.max(0, DAY.findIndex(([at], n) => n + 1 < DAY.length && t >= at && t <= DAY[n + 1][0]));
+  const [from, a] = DAY[i], [to, b] = DAY[i + 1], along = (t - from) / (to - from);
+  for (let c = 0; c < COLORS.length; c++)
+    for (let k = 0; k < 3; k++) palette[c * 3 + k] = Math.round(mix((a[c] >> (16 - 8 * k)) & 255, (b[c] >> (16 - 8 * k)) & 255, along)) / 255;
+  return {
+    night: smoothstep(52, 70, t) * (1 - smoothstep(114, 128, t)),
+    sunDrop: 84 * smoothstep(42, 64, t) * (1 - smoothstep(118, 140, t)),
+    moonRise: smoothstep(63, 80, t) * (1 - smoothstep(104, 119, t)),
+    city: smoothstep(56, 72, t) * (1 - smoothstep(108, 121, t)),
+  };
+}
+
+// ---- Shaders -----------------------------------------------------------------------------------
+
+const FOCAL = 250;      // focal length in pixels
+const HORIZON = 154.5;  // horizon row when the camera is level
+
+const MATERIALS = ['Black', 'Lamp', 'Trunk', 'Leaf', 'Sand', 'Wood', 'Sail', 'Hull'];
+const M = Object.fromEntries(MATERIALS.map((name, i) => [name, i]));
+
+// How a face gets its light. SMOOTH: from its normal. FACING: from the side one sees. THIN: some light
+// shines through.
+const SMOOTH = 0, FACING = 1, THIN = 2;
+
+const U = Object.fromEntries(Object.entries({
+  uTime: 0, uYaw: 0, uCamY: 1, uShift: 0, uHorizon: HORIZON, uSize: new THREE.Vector2(), uTop: 0, uMirror: false,
+  uNight: 0, uSunDrop: 0, uMoonRise: 0, uCity: 0, uGrid: new THREE.Vector2(), uCell: new THREE.Vector3(), uRippleId: 0, uRippleAt: 0,
+  uSwell: 0, uWaves: new THREE.Vector3(),
+  uPalette: palette, uBack: null, uMirrored: null, uSolid: null,
+}).map(([name, value]) => [name, { value }]));
+
+// Waves of the sea: direction and tightness (radians per unit, x and z), speed (radians per second), share of the height.
+const WAVES = [[.05, .2, 1.4, .4], [.13, .37, 1.95, .35], [-.36, .56, 2.55, .25]];
+
+const COMMON = `
+precision highp int;
+#define PI 3.14159265
+#define FOCAL ${FOCAL}.
+${COLORS.map((name, i) => `#define ${name} ${i}`).join('\n')}
+${MATERIALS.map((name, i) => `#define m${name} ${i}`).join('\n')}
+uniform float uTime, uYaw, uCamY, uHorizon, uNight, uSunDrop, uMoonRise, uCity, uRippleAt;
+uniform int uShift, uTop, uRippleId;
+uniform vec2 uSize, uGrid;
+uniform vec3 uCell;
+uniform bool uMirror;
+float hash(int n) {
+  uint x = uint(n) * 0x9E3779B1u;
+  x = (x ^ (x >> 15)) * 0x85EBCA77u;
+  x = (x ^ (x >> 13)) * 0xC2B2AE3Du;
+  return float((x ^ (x >> 16)) & 0xFFFFFFu) / 16777216.;
+}
+float wrapAngle(float a) { return a - 2. * PI * round(a / (2. * PI)); }
+// 0 is kept for "nothing here".
+vec4 number(int color) { return vec4(float(color + 1) / 255., 0, 0, 1); }
+`;
+
+const place = `
+flat out int vKind;
+out float vLight;
+out vec2 vUv;
+const vec3 kSun = vec3(0, .2425356, .9701425);
+void place(vec3 p, vec3 normal, vec3 seenAt, int mode) {
+  float s = dot(normalize(mat3(modelMatrix) * normal), kSun);
+  if (mode != ${SMOOTH} && dot(mat3(modelViewMatrix) * normal, (modelViewMatrix * vec4(seenAt, 1)).xyz) > 0.) s = -s;
+  // Light wraps a little around objects, otherwise everything seen against the sun would stay flat.
+  vLight = clamp((s + .35) / 1.35, 0., 1.);
+  if (mode == ${THIN}) vLight = max(vLight, .45 * abs(s));
+  // Far objects sink below the horizon, like ships at sea: new islands rise out of the water.
+  vec4 v = modelViewMatrix * vec4(p, 1);
+  float over = max(0., length(v.xz) - 330.), y = v.y + uCamY - over * over * .00046;
+  v.y = (uMirror ? -y : y) - uCamY;
+  gl_Position = projectionMatrix * v;
+}`;
+
+const solidVertex = COMMON + place + `
+in vec4 aInfo;  // material, light mode, u, v
+void main() {
+  vKind = int(aInfo.x + .5);
+  vUv = aInfo.zw;
+  place(position, normal, position, int(aInfo.y + .5));
+}`;
+
+// Palms bend in the wind, so their shape is worked out here.
+const palmVertex = COMMON + place + `
+uniform vec3 uBase, uBend, uCrown;  // trunk: a quadratic curve
+uniform vec2 uRadii;
+uniform float uPhase;
+in vec4 aFrond;  // azimuth, elevation, length, droop
+in vec3 aRib;    // width, number of the frond, side of the midrib
+// position: how far along, then angle around the trunk or 1 on the edge of the frond, then start of the segment (-1 for the trunk)
+float wind(float speed, float offset) { return sin(uTime * speed + offset) - sin(offset); }
+vec3 crown, along, side;
+vec3 rib(float t) { return crown + along * t - vec3(0, aFrond.z * aFrond.w * t * t, 0); }
+vec3 edge(float t) {
+  float w = aRib.x * pow(max(0., t < .35 ? .4 + .6 * t / .35 : (1. - t) / .65), .55);
+  return rib(t) + side * (.6 * w * aRib.z) - vec3(0, .7 * w, 0);
+}
+void main() {
+  crown = uCrown + vec3(.7 * wind(.7, uPhase), 0, .5 * wind(.6, uPhase + 1.));
+  float t = position.x;
+  if (position.z < 0.) {
+    vec3 p = mix(mix(uBase, uBend, t), mix(uBend, crown, t), t);
+    vec3 up = normalize(mix(uBend - uBase, crown - uBend, t)), u = normalize(cross(up, vec3(0, 0, 1))), v = cross(up, u);
+    vec3 n = u * cos(position.y) + v * sin(position.y);
+    vKind = mTrunk;
+    vUv = vec2(t, 0);
+    p += n * mix(uRadii.x, uRadii.y, t);
+    place(p, n, p, ${SMOOTH});
+    return;
+  }
+  // Fronds: arched strips folded along the midrib, so they have thickness from every side.
+  float azimuth = aFrond.x + .03 * wind(.9, uPhase + aRib.y), elevation = aFrond.y + .045 * wind(1.4, uPhase + aRib.y * 1.7);
+  vec3 flat_ = vec3(cos(azimuth), 0, sin(azimuth));
+  along = flat_ * (aFrond.z * cos(elevation)) + vec3(0, aFrond.z * sin(elevation), 0);
+  side = vec3(-flat_.z, 0, flat_.x);
+  float t0 = position.z;
+  vec3 a = rib(t0), b = rib(t0 + 1. / 9.), n = normalize(cross(b - a, edge(t0) - a));
+  vKind = mLeaf;
+  vUv = position.xy;
+  place(position.y > .5 ? edge(t) : rib(t), n, a, ${THIN});
+}`;
+
+const solidFragment = COMMON + `
+flat in int vKind;
+in float vLight;
+in vec2 vUv;
+out vec4 outColor;
+const int kWarm[4] = int[4](Black, DarkRed, Pink, Yellow);
+const int kBark[4] = int[4](Black, DarkRed, DarkRed, Pink);
+const int kPaint[4] = int[4](Blue, LightBlue, White, White);
+const int kCloth[4] = int[4](DarkRed, Pink, White, White);
+float close;
+int row;
+// Shades are dithered by alternating rows, like the sky.
+int level(float light) { return clamp(int(light * close * 3. + ((row & 1) == 1 ? .8 : .2)), 0, 3); }
+
+// Color of a point, or -1 to see through. Far objects are pure silhouettes; light and detail appear as they come closer.
+int shade(float distance) {
+  float light = vLight, u = vUv.x, v = vUv.y;
+  close = clamp((230. - distance) / 110., 0., 1.);
+  switch (vKind) {
+    case mLamp: return Lamp;
+    case mTrunk: return kBark[level(fract(u * 13.) < .3 ? light * .4 : light * 1.1)];
+    case mLeaf:  // cut the edge into leaflets
+      if (v > 1. - .85 * close * abs(fract(u * 10.) * 2. - 1.)) return -1;
+      return kWarm[level(light)];
+    case mSand: {  // v is the height above the water: foam on the shore, sand, then dark undergrowth
+      float foam = .35 + .25 * sin(uTime * 1.6 + u * 9.) + .15 * sin(u * 31.);
+      if (close > .15 && v < foam) return (row & 1) == 1 ? White : LightBlue;
+      return kWarm[level(v > 5.5 ? light * .45 : light * 1.2)];
+    }
+    case mWood: return kBark[level(light * 1.3)];
+    case mSail: return close > 0. ? kCloth[level(light)] : Black;
+    case mHull: return kPaint[level(light)];
+  }
+  return Black;
+}
+void main() {
+  float y = uSize.y - gl_FragCoord.y - float(uTop), nearness = gl_FragCoord.w;
+  row = int(floor(y));
+  if (uMirror && nearness < 1. / 200.) discard;
+  // Skip what is on the wrong side of the water, and leave the bright horizon line visible.
+  float waterline = FOCAL * uCamY * nearness;
+  if (uMirror ? y - uHorizon < waterline : y - uHorizon > waterline - 1.4) discard;
+  int color = shade(1. / nearness);
+  if (color < 0) discard;
+  outColor = number(color);
+}`;
+
+const screenVertex = `void main() { gl_Position = vec4(position.xy, 0, 1); }`;
+
+// Raster bars, one letter per screen row.
+const letters = text => `int[${text.length}](${[...text].map(c => ({ W: 'White', b: 'Blue', p: 'Purple', k: 'Pink', Y: 'Yellow', r: 'DarkRed' })[c] ?? 'Black').join()})`;
+const SKY = 'b...b...b.b.b.b.bbb.bbb.bbbbbbbbbbbbbbbbbbbbbbbb' + 'pbbbpbbbpbpbpbpbpppbppppppppppppppppppppkpppkpkpkpkp' + 'kkkkkkkkkkkkYkYkYYYW';  // rows 35 to 154
+const SUN = 'WWYWYWYYYYYYYYYYYYYYYYYYYYYYYY' + 'kYkYkYkYkkkYkkkkkkkkkkkk' + 'rkkkrrrrrrrrrrrrrrrrrrrrrrrr';  // rows 72 to 153
+const WATER = 'Wkkkpkpkpppppppppppppp' + 'bpppbbppp' + 'b.bbbbbbb...b';  // from the horizon towards the camera
+// Half-width of the reflection of the sun on the far water, same rows.
+const GLINT = [0, 0, 0, 38, 37, 0, 46, 0, 0, 54, 24, 24, 48, 0, 0, 34, 34, 0, 0, 0, 0, 0, 0, 30, 0, 0, 0, 0, 22, 0, 22];
+
+const skyFragment = COMMON + `
+out vec4 outColor;
+const int kSky[${SKY.length}] = ${letters(SKY)};
+void main() {
+  int i = int(floor(uSize.y - gl_FragCoord.y)) - uTop - uShift - 35;
+  outColor = number(i < 0 || i >= ${SKY.length} ? Black : kSky[i]);
+}`;
+
+const starVertex = COMMON + `
+in vec4 aStar;     // azimuth, row, color, number
+in float aFrom;    // how dark it must be to see it
+flat out int vColor;
+void main() {
+  float a = wrapAngle(aStar.x - uYaw), row = aStar.y + float(uShift);
+  if (abs(a) > 1.2 || aStar.y > 154. || aFrom >= uNight) { gl_Position = vec4(2, 2, 2, 1); return; }
+  // Twinkle: each star dims briefly, on its own period.
+  int id = int(aStar.w);
+  float beat = fract(uTime * (.25 + .3 * hash(id)) + .8 * hash(id + 500));
+  vColor = int(aStar.z);
+  if (beat > .93) vColor = vColor == White ? LightBlue : Grey;
+  vec2 p = vec2(floor((uSize.x / 2. + FOCAL * tan(a)) / 2.) * 2., row + float(uTop)) + position.xy * vec2(2, 1);
+  gl_Position = vec4(p.x / uSize.x * 2. - 1., 1. - p.y / uSize.y * 2., 0, 1);
+}`;
+const starFragment = COMMON + `
+flat in int vColor;
+out vec4 outColor;
+void main() { outColor = number(vColor); }`;
+
+// Sun, moon, city and water.
+const backdropFragment = COMMON + `
+out vec4 outColor;
+const int kSun[${SUN.length}] = ${letters(SUN)};
+const int kWater[${WATER.length}] = ${letters(WATER)};
+const float kGlint[${GLINT.length}] = float[${GLINT.length}](${GLINT.map(v => v + '.').join()});
+// Stripes cut in the sun: centre row and thickness as they slide down.
+const float kStripeRow[7] = float[7](87., 96., 107., 119., 133., 147., 161.);
+const float kStripeSize[7] = float[7](0., 1., 1., 3., 3., 5., 6.);
+const vec3 kCraters[5] = vec3[5](vec3(-6, -5, 4.5), vec3(5, 3, 5.5), vec3(-5, 8, 3), vec3(8, -7, 2.5), vec3(-11, 2, 2));
+
+// Screen column of something infinitely far away.
+float columnOf(float azimuth) {
+  float a = wrapAngle(azimuth - uYaw);
+  return abs(a) < 1.2 ? uSize.x / 2. + FOCAL * tan(a) : -1e4;
+}
+int moon(int x, int y, float azimuth, int row, int radius) {
+  int dx = x - (int(columnOf(azimuth)) & ~1), dy = y - row - uShift;
+  if (dx < -radius - 1 || dx > radius || dx * dx + dy * dy > radius * radius) return -1;
+  vec2 m = vec2(dx, dy) * 17. / float(radius);
+  for (int i = 0; i < 5; i++) if (distance(m, kCraters[i].xy) < kCraters[i].z) return LightBlue;
+  return m.x + m.y > 15. && (y & 1) == 1 ? LightBlue : White;
+}
+int sun(int px, int y) {
+  int sunk = int(round(uSunDrop)), row = y - uShift - sunk;
+  if (row < 72 || row + sunk >= 153) return -1;  // the bright line right above the horizon goes across the sun
+  float slide = fract(uTime * .12), dy = float(row) - 143.5;
+  for (int i = 0; i < 6; i++)
+    if (abs(float(row) - mix(kStripeRow[i], kStripeRow[i + 1], slide)) < mix(kStripeSize[i], kStripeSize[i + 1], slide) / 2.) return -1;
+  float half_ = sqrt(max(0., 72.3 * 72.3 - dy * dy)), at = columnOf(0.);
+  return px >= int(round(at - half_)) && px < int(round(at + half_)) ? kSun[row - 72] : -1;
+}
+
+// Color of the skyline at a column (0 = straight ahead) and a height above the horizon.
+int cityAt(int column, int up) {
+  for (int depth = 0; depth < 2; depth++) {
+    int width = depth == 1 ? 16 : 12, block = int(floor(float(column) / float(width)));
+    int seed = block * 13 + depth * 1000, inside = column - block * width;
+    float spread = abs(float(column) / 175.);
+    if (spread > 1. || inside >= width - (hash(seed) < .6 ? 2 : 0)) continue;
+    int top = int((depth == 1 ? 20. + 46. * hash(seed + 1) : 8. + 28. * hash(seed + 1)) * (1. - .75 * spread * spread));
+    if (up >= top) {
+      if (!(hash(seed + 2) > .62 && inside / 2 == width / 4 && up < top + 9)) continue;  // antenna
+      return up >= top + 7 && mod(uTime + 2. * hash(seed + 3), 1.8) < .9 ? Red : Black;
+    }
+    int wx = inside / 2, wy = up / 3, id = seed * 977 + wx * 31 + wy * 57;
+    bool pane = up % 3 == 1 && wx > 0 && wx < width / 2 - 1 && up < top - 1;
+    // Someone switches a light on or off from time to time.
+    if (pane && hash(id + int(uTime * .15 + 9. * hash(id))) > .52) {
+      float tone = hash(seed + 4) * .6 + hash(id + 1) * .4;
+      return tone < .5 ? Lamp : tone < .72 ? Cyan : GridPink;
+    }
+    return depth == 1 ? Blue : Black;
+  }
+  return -1;
+}
+int cityColumn(int x) { return int(round(FOCAL * wrapAngle(atan((float(x) + 1. - uSize.x / 2.) / FOCAL) + uYaw))); }
+int citySunk() { return int((1. - uCity) * 78.); }
+
+int sky(int px, int x, int y) {
+  int color = -1, c;
+  // A shooting star now and then, somewhere in front of the camera.
+  int n = int(uTime / 11.);
+  float t = (uTime - float(n) * 11.) / .55;
+  if (n > 0 && t < 1.) {
+    float way = hash(n) < .5 ? -1. : 1.;
+    for (int i = 0; i < 9; i++) {
+      float along = t * 60. - float(i * 2);
+      if (along < 0.) break;
+      if (x == (int(uSize.x / 2. - 132. + 260. * hash(n + 90) + way * along * 1.6) & ~1) && y == int(6. + 14. * hash(n + 91) + along * .45) + uShift)
+        color = i < 3 ? White : i < 6 ? LightBlue : Grey;
+    }
+  }
+  // By day the moon is right behind you when you look at the sun; at night it rises ahead.
+  if (y < 154 + uShift) {
+    if (uNight < 1. && (c = moon(x, y, PI, int(62. + 110. * uNight), 17)) >= 0) color = c;
+    if (uMoonRise > 0. && (c = moon(x, y, 0., int(182. - 118. * uMoonRise), 25)) >= 0) color = c;
+  }
+  if ((c = sun(px, y)) >= 0) color = c;
+  int up = 153 + uShift - y + citySunk();
+  if (uCity > 0. && y < 154 + uShift && up < 78 && (c = cityAt(cityColumn(x), up)) >= 0) color = c;
+  return color;
+}
+
+uniform float uSwell;  // height of the waves
+uniform vec3 uWaves;   // where each of them is under the camera
+const vec3 kWaves[3] = vec3[3](${WAVES.map(([x, z, , size]) => `vec3(${x}, ${z}, ${size})`).join()});
+// Height of the sea at a point measured from the camera, then its slope along x and z.
+vec3 swell(vec2 p) {
+  vec3 sum = vec3(0);
+  for (int i = 0; i < 3; i++) {
+    float a = dot(kWaves[i].xy, p) + uWaves[i];
+    sum += kWaves[i].z * vec3(sin(a), cos(a) * kWaves[i].xy);
+  }
+  return sum * uSwell * (1. - smoothstep(20., 90., length(p)));  // flat far away, where it would only be noise
+}
+
+float distToLine(float v, float cell) { return abs(v - cell * round(v / cell)); }
+
+int water(int x, int band) {
+  float c = cos(uYaw), s = sin(uYaw), below = float(band);
+  // Follow the line of sight down to the first wave it meets.
+  float aside = (float(x) - uSize.x / 2.) / FOCAL, z = FOCAL * uCamY / below, rows = below;
+  vec2 ray = vec2(aside * c + s, c - aside * s);  // on the ground, per unit of distance ahead
+  vec3 wave = vec3(0);
+  if (z < 110.) {
+    float reach = uSwell / uCamY, from = z * (1. - reach), to = z * (1. + reach), before = from, above = uCamY - below * from / FOCAL - swell(ray * from).x;
+    for (int i = 1; i <= 12; i++) {
+      float at = mix(from, to, float(i) / 12.), gap = uCamY - below * at / FOCAL - swell(ray * at).x;
+      if (gap <= 0.) { z = mix(before, at, above / max(1e-5, above - gap)); break; }
+      before = at;
+      above = gap;
+    }
+    wave = swell(ray * z);
+    rows = max(.3 * below, below + FOCAL * dot(wave.yz, ray));  // a slope that faces us takes more rows on the screen
+  }
+  float perPixel = z / FOCAL;  // size of a pixel at that distance
+  // The light that shines on the water: the sun or the moon ahead, or the moon behind.
+  float sunLeft = clamp(1. - uSunDrop / 70., 0., 1.);
+  bool ahead = c > 0., sunny = ahead && sunLeft > 0.;
+  float shine = sunny ? sunLeft : .55 * (ahead ? uMoonRise : 1. - uNight), lightX = columnOf(ahead ? 0. : PI);
+
+  // Sun reflection: thin glints far away, then lens-shaped ripples.
+  float glintHalf = 0., glintX = lightX;
+  if (band < ${GLINT.length}) {
+    glintHalf = kGlint[band] * (1. + .12 * (sin(uTime * 2.3 + below * 1.9) - sin(below * 1.9)));
+  } else {
+    float q = z / uCell.z + uRippleAt, n = round(q), u = (q - n) / .27;
+    int id = int(n) + uRippleId;
+    if (abs(u) < 1.) glintHalf = (20. + 14. * hash(id + 4000)) * pow(1. - u * u, .7);
+    glintX += 14. * (hash(id + 4077) - .5) + 3. * sin(uTime * 1.1 + float(id) * 2.1);
+  }
+  glintHalf *= shine;
+  int glint = !sunny ? (band < 31 ? White : LightBlue) : band < 31 ? Yellow : Pink;
+  int color = abs(float(x) + 1. - glintX) < glintHalf ? glint : band < ${WATER.length} ? kWater[band] : Black;
+
+  float dx = ray.x * z, dz = ray.y * z;
+  // How much ground this pixel covers along each axis, so that lines never break up.
+  float coverX = max(2. * perPixel * abs(c), abs(dx) / rows), coverZ = max(2. * perPixel * abs(s), abs(dz) / rows);
+  if (coverZ < .62 * uCell.y) {
+    float d = distToLine(uGrid.y + dz, uCell.y);
+    if (d < coverZ / 2. + .025) color = GridPink;
+    else if (band > 34 && d < coverZ * 1.5 + .025) color = band < 55 && color == Black ? Blue : GridPurple;
+  }
+  if (band > 12 && coverX < .9 * uCell.x && distToLine(uGrid.x + dx, uCell.x) < coverX / 2.)
+    color = abs(float(x) + 1. - lightX) < 44. * shine ? glint : band > 65 ? GridPink : GridPurple;
+
+  // Of the city, only the lights show in the water, stretched and shaken by the ripples.
+  if (uCity > 0. && band > 1 && band < 52 && (band & 1) == 0 && hash(band * 31 + x / 6) >= below / 60.) {
+    int sway = 2 * int(round((.6 + below * .03) * sin(below * .9 + uTime * 2.4)));
+    int light = cityAt(cityColumn(x + sway), band * 3 / 4 / 3 * 3 + 1 + citySunk());
+    if (light >= Lamp || light == GridPink) color = light;
+  }
+  return color;
+}
+void main() {
+  int px = int(gl_FragCoord.x), y = int(floor(uSize.y - gl_FragCoord.y)) - uTop, below = y - 154 - uShift;
+  int color = below > 0 ? water(px & ~1, below) : sky(px, px & ~1, y);
+  if (color < 0) discard;
+  outColor = number(color);
+}`;
+
+const composeFragment = COMMON + `
+uniform sampler2D uBack, uMirrored, uSolid;
+uniform vec3 uPalette[${COLORS.length}];
+out vec4 outColor;
+int read(sampler2D map, int x, int y) { return int(texelFetch(map, ivec2(x, y), 0).r * 255. + .5); }
+void main() {
+  int x = int(gl_FragCoord.x), line = int(gl_FragCoord.y), y = int(uSize.y) - 1 - line - uTop;
+  int color = read(uBack, x, line), c;
+  // Reflections: every other row, broken up by the ripples.
+  if ((y & 1) == 0) {
+    int sway = int(round(1.6 * sin(float(y) * .7 + uTime * 2.6)));
+    if ((c = read(uMirrored, clamp(x / 2 + sway, 0, int(uSize.x) / 2 - 1), line)) > 0) color = c;
+  }
+  if ((c = read(uSolid, x / 2, line)) > 0) color = c;
+  outColor = vec4(uPalette[max(color - 1, 0)], 1);
+}`;
+
+// ---- Models ------------------------------------------------------------------------------------
+
+const material = (vertexShader, fragmentShader, uniforms = {}, options = {}) =>
+  new THREE.ShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader, fragmentShader, uniforms: { ...U, ...uniforms }, side: THREE.DoubleSide, ...options });
+
+const solidMaterial = material(solidVertex, solidFragment, {}, { depthFunc: THREE.LessDepth });
+
+function meshOf(geometry, mat) {
+  const mesh = new THREE.Mesh(geometry, mat);
+  mesh.frustumCulled = false;  // the shaders move things around
+  return mesh;
+}
+
+const placed = (origin, yaw, scale = 1) => {
+  const c = Math.cos(yaw) * scale, s = Math.sin(yaw) * scale;
+  return { origin, x: [c, 0, -s], y: [0, scale, 0], z: [s, 0, c] };
+};
+const HERE = placed([0, 0, 0], 0);
+
+// A bag of triangles. Models are built in it with simple solids, seen from the current frame.
+class Shape {
+  static STRIDE = 10;  // position, normal, material, light mode, u, v
+  constructor(capacity) {
+    this.data = new Float32Array(capacity * Shape.STRIDE);
+    this.clear();
+  }
+  clear() { this.count = 0; this.frame = HERE; return this; }
+  at(p) { const { origin, x, y, z } = this.frame; return add(add(add(origin, mul(x, p[0])), mul(y, p[1])), mul(z, p[2])); }
+  turned(n) { const { x, y, z } = this.frame; return normalize(add(add(mul(x, n[0]), mul(y, n[1])), mul(z, n[2]))); }
+
+  // Vertices are [position, normal, u, v], already in the world.
+  triangle(kind, mode, ...vertices) {
+    if ((this.count + 3) * Shape.STRIDE > this.data.length) return;
+    for (const [p, n = [0, 1, 0], u = 0, v = 0] of vertices) this.data.set([...p, ...n, kind, mode, u, v], this.count++ * Shape.STRIDE);
+  }
+  quad(kind, mode, a, b, c, d) { this.triangle(kind, mode, a, b, c); this.triangle(kind, mode, a, c, d); }
+
+  // Flat face with 3 or 4 corners.
+  face(kind, ...corners) {
+    const [a, b, c, d = c] = corners.map(p => this.at(p)), n = normalize(cross(sub(b, a), sub(c, a)));
+    this.quad(kind, FACING, [a, n, 0, 0], [b, n, 1, 0], [c, n, 1, 1], [d, n, 0, 1]);
+  }
+  box(kind, center, [hx, hy, hz]) {
+    const corner = i => add(center, [i & 1 ? hx : -hx, i & 2 ? hy : -hy, i & 4 ? hz : -hz]);
+    for (const f of [[0, 1, 3, 2], [4, 5, 7, 6], [0, 1, 5, 4], [2, 3, 7, 6], [0, 2, 6, 4], [1, 3, 7, 5]]) this.face(kind, ...f.map(corner));
+  }
+  // Upright tube or cone; u runs from 0 at the bottom to 1 at the top.
+  tube(kind, bottom, height, r0, r1, sides, turn = 0) {
+    const rim = (i, t) => {
+      const a = turn + TAU * i / sides, r = mix(r0, r1, t), c = Math.cos(a), s = Math.sin(a);
+      return [this.at(add(bottom, [r * c, height * t, r * s])), this.turned([c * height, r0 - r1, s * height]), t, 0];
+    };
+    for (let i = 0; i < sides; i++) this.quad(kind, SMOOTH, rim(i, 0), rim(i, 1), rim(i + 1, 1), rim(i + 1, 0));
+  }
+  geometry(usage = THREE.StaticDrawUsage) {
+    const geometry = new THREE.BufferGeometry(), data = usage === THREE.StaticDrawUsage ? this.data.slice(0, this.count * Shape.STRIDE) : this.data;
+    this.buffer = new THREE.InterleavedBuffer(data, Shape.STRIDE).setUsage(usage);
+    [['position', 3, 0], ['normal', 3, 3], ['aInfo', 4, 6]].forEach(([name, size, at]) =>
+      geometry.setAttribute(name, new THREE.InterleavedBufferAttribute(this.buffer, size, at)));
+    return geometry;
+  }
+}
+
+// A shape that is made again for every picture, near the camera.
+class LiveShape extends Shape {
+  constructor(capacity, mat) {
+    super(capacity);
+    this.mesh = meshOf(this.geometry(THREE.DynamicDrawUsage), mat);
+  }
+  upload(z) {
+    this.mesh.position.z = z;
+    this.mesh.geometry.setDrawRange(0, this.count);
+    this.buffer.clearUpdateRanges();
+    this.buffer.addUpdateRange(0, this.count * Shape.STRIDE);
+    this.buffer.needsUpdate = true;
+  }
+}
+
+// ---- Palm trees --------------------------------------------------------------------------------
+
+// Trunk (foot, bend, crown, two radii), then fronds: azimuth, elevation, length, droop, width.
+const PALMS = [
+  { base: [-165.1, 7, 0], bend: [-170, 32, 3], crown: [-148.5, 58.3, 0], radii: [3.52, 3.5], fronds: [
+    [2.813, 1.067, 38.95, .432, 10.5], [.259, .676, 37.56, .678, 10.5], [3.222, .698, 36.06, .57, 8.04], [.267, .167, 32.71, .278, 10.5],
+    [3.028, .467, 42.31, .938, 9.96], [.819, .163, 38.5, .914, 10.5], [-.61, -.55, 35.82, .52, 5.73], [3.828, -.424, 32.05, .353, 9.96],
+    [1.471, 1.056, 41.45, .397, 10.5], [-1.925, .256, 32.38, .478, 10.5]] },
+  { base: [-158, 7, 0], bend: [-138.6, 28.7, -4], crown: [-113.9, 33.3, 0], radii: [2.56, 1.8], fronds: [
+    [2.72, .358, 33.02, .311, 7.63], [1.005, -.325, 14, .95, 9.2], [3.307, .892, 39.93, .871, 9.26], [-.075, .358, 19.69, .898, 6.64],
+    [2.951, .925, 44, .146, 7.75], [-.3, -.057, 22.52, .41, 9.94], [-.263, 1.119, 22.6, .614, 9.31], [4.453, .471, 35.48, .889, 9.5],
+    [1.812, .842, 40.55, .629, 10.17], [-1.614, .467, 43.07, .166, 8.42]] },
+  { base: [186.2, 7, 0], bend: [180.4, 34.9, -3], crown: [169, 48, 0], radii: [2.53, 1.8], fronds: [
+    [2.869, .527, 23.44, .504, 9.95], [.253, .495, 40.09, .95, 10.35], [3.487, 1.213, 31.15, .625, 5.48], [-.347, -.191, 42.27, .918, 6.06],
+    [3.381, -.043, 31.95, .582, 10.5], [.398, .587, 25.41, 0, 9.02], [-.623, -.005, 28.5, .368, 7.95], [3.865, -.234, 24.76, .709, 5.61],
+    [2.075, .9, 34.54, .701, 9.05], [-1.345, .313, 35.53, .613, 8.81]] },
+];
+
+const palmModels = PALMS.map(palm => {
+  const position = [], frond = [], rib = [];
+  const push = (points, f, r) => { for (const i of [0, 1, 2, 0, 2, 3]) { position.push(...points[i]); frond.push(...f); rib.push(...r); } };
+  const SEGMENTS = 10, SIDES = 8, STEPS = 9;
+  for (let i = 0; i < SEGMENTS; i++)
+    for (let k = 0; k < SIDES; k++) {
+      const t0 = i / SEGMENTS, t1 = (i + 1) / SEGMENTS, a0 = TAU * k / SIDES, a1 = TAU * (k + 1) / SIDES;
+      push([[t0, a0, -1], [t1, a0, -1], [t1, a1, -1], [t0, a1, -1]], [0, 0, 0, 0], [0, 0, 0]);
+    }
+  palm.fronds.forEach(([azimuth, elevation, length, droop, width], n) => {
+    for (let i = 0; i < STEPS; i++)
+      for (const side of [1, -1]) {
+        const t0 = i / STEPS, t1 = (i + 1) / STEPS;
+        push([[t0, 1, t0], [t1, 1, t0], [t1, 0, t0], [t0, 0, t0]], [azimuth, elevation, length, droop], [width, n, side]);
+      }
+  });
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(position, 3));
+  geometry.setAttribute('aFrond', new THREE.Float32BufferAttribute(frond, 4));
+  geometry.setAttribute('aRib', new THREE.Float32BufferAttribute(rib, 3));
+  const mat = material(palmVertex, solidFragment, {
+    uBase: { value: new THREE.Vector3(...palm.base) }, uBend: { value: new THREE.Vector3(...palm.bend) },
+    uCrown: { value: new THREE.Vector3(...palm.crown) }, uRadii: { value: new THREE.Vector2(...palm.radii) }, uPhase: { value: 0 },
+  }, { depthFunc: THREE.LessDepth });
+  return { ...palm, geometry, mat };
+});
+
+function palmMesh(model, { origin, x, y, z }, phase) {
+  const mesh = meshOf(model.geometry, model.mat);
+  mesh.matrixAutoUpdate = false;
+  mesh.matrix.set(x[0], y[0], z[0], origin[0], x[1], y[1], z[1], origin[1], x[2], y[2], z[2], origin[2], 0, 0, 0, 1);
+  mesh.onBeforeRender = () => { model.mat.uniforms.uPhase.value = phase; model.mat.uniformsNeedUpdate = true; };
+  return mesh;
+}
+
+// ---- Islands -----------------------------------------------------------------------------------
+
+// Islands come in pairs, one on each side (0 = left, 1 = right) of a channel along the z axis.
+const pairZ = pair => 250 + 700 * pair;
+const firstPairAfter = z => Math.max(0, Math.ceil((z - 250) / 700));
+function islandAt(pair, side) {
+  const seed = pair * 97 + side * 31;
+  return { x: (side ? 1 : -1) * (165 + 60 * hash(seed)), z: pairZ(pair) + 260 * (hash(seed + 1) - .5),
+           radiusX: 60 + 35 * hash(seed + 2), radiusZ: 45 + 30 * hash(seed + 3), height: 7 + 5 * hash(seed + 4) };
+}
+const islandHeight = (isle, rho) => isle.height * (1 - rho ** 2.5);
+const visiblePairs = z => { const next = firstPairAfter(z), out = []; for (let p = Math.max(0, next - 2); p <= next + 1; p++) out.push(p); return out; };
+
+// A sailboat is anchored near one island out of four.
+const hasSailboat = (pair, side) => mod(pair + (side === pair % 2 ? 0 : 2), 4) === 0;
+const inward = side => side ? -1 : 1;
+
+function addIsland(shape, isle, seed) {
+  const SIDES = 36, RINGS = 8;
+  const at = (ring, side) => {
+    const rho = ring / RINGS, a = TAU * side / SIDES, c = Math.cos(a), s = Math.sin(a);
+    const slope = 2.5 * isle.height * rho ** 1.5, h = islandHeight(isle, rho);
+    return [[isle.x + isle.radiusX * rho * c, h, isle.z + isle.radiusZ * rho * s], normalize([slope * c / isle.radiusX, 1, slope * s / isle.radiusZ]), a, h];
+  };
+  for (let r = 0; r < RINGS; r++) for (let s = 0; s < SIDES; s++) shape.quad(M.Sand, SMOOTH, at(r, s), at(r + 1, s), at(r + 1, s + 1), at(r, s + 1));
+  // Tufts of grass around the top.
+  for (let i = 0; i < 14; i++) {
+    const n = i * 7 + seed, a = TAU * hash(n), rho = .45 * Math.sqrt(hash(n + 1)), size = 1.5 + 2 * hash(n + 2);
+    const p = [isle.x + isle.radiusX * rho * Math.cos(a), islandHeight(isle, rho) - .5, isle.z + isle.radiusZ * rho * Math.sin(a)];
+    for (const across of [[size, 0, 0], [0, 0, size]]) shape.triangle(M.Black, SMOOTH, [sub(p, across)], [add(p, across)], [add(p, [0, 1.6, 0])]);
+  }
+}
+
+function addSailboat(s, time) {
+  const RIBS = [[-13, 3, 3.4, .4], [-6, 4, 3, -1], [3, 3.8, 3.1, -1.2], [10, 1.8, 3.9, -.4], [15, .1, 4.8, 3]];  // z, half-width, deck, keel
+  for (let i = 0; i + 1 < RIBS.length; i++) {
+    const [az, aw, ay, ak] = RIBS[i], [bz, bw, by, bk] = RIBS[i + 1];
+    for (const side of [-1, 1]) s.face(M.Hull, [side * aw, ay, az], [side * bw, by, bz], [0, bk, bz], [0, ak, az]);
+    s.face(M.Wood, [-aw, ay, az], [aw, ay, az], [bw, by, bz], [-bw, by, bz]);
+  }
+  s.box(M.Wood, [0, 4.5, -4], [2.2, 1.6, 4]);
+  s.box(M.Lamp, [0, 4.8, -4], [2.4, .6, 2.6]);
+  s.tube(M.Wood, [0, 3, 2], 45, .55, .35, 5);
+  s.tube(M.Lamp, [0, 47.5, 2], 1.4, .8, .8, 5);
+  const belly = 2.5 + .7 * Math.sin(time * .8), main = [belly, 24, -2.5], jib = [belly * .7, 18, 6];
+  s.face(M.Sail, [0, 46, 1.6], main, [0, 8, 1.6]);
+  s.face(M.Sail, [0, 46, 1.6], [0, 8.5, -13], main);
+  s.face(M.Sail, [0, 8, 1.6], main, [0, 8.5, -13]);
+  s.face(M.Sail, [0, 41, 2.6], jib, [0, 8, 3]);
+  s.face(M.Sail, [0, 41, 2.6], [0, 5.5, 14], jib);
+  s.face(M.Sail, [0, 8, 3], jib, [0, 5.5, 14]);
+}
+
+// Everything that does not move on two islands.
+function buildPair(pair) {
+  const group = new THREE.Group(), z0 = pairZ(pair);
+  group.position.z = z0;
+  for (const side of [0, 1]) {
+    const world = islandAt(pair, side), isle = { ...world, z: world.z - z0 }, seed = pair * 97 + side * 31;
+    const shape = new Shape(4000);
+    addIsland(shape, isle, Math.trunc(world.z + world.x));
+    const mesh = meshOf(shape.geometry(), solidMaterial);
+    mesh.userData.owned = true;
+    group.add(mesh);
+
+    const middle = hasSailboat(pair, side) ? .25 : .48;
+    const palms = 1 + Math.floor(3 * hash(seed + 5));
+    for (let i = 0; i < palms; i++) {
+      const s = seed + 10 + i * 5, model = palmModels[Math.floor(hash(s) * palmModels.length)];
+      // Spread the palms around the island so that their trunks do not overlap.
+      const a = TAU * (hash(seed + 6) + (i + .4 * hash(s + 1)) / palms), rho = middle + .2 * hash(s + 2);
+      const frame = placed([0, 0, 0], TAU * hash(s + 3), .75 + .5 * hash(s + 4));
+      // Bring the foot of the trunk to the island.
+      const foot = add(add(mul(frame.x, model.base[0]), mul(frame.y, model.base[1])), mul(frame.z, model.base[2]));
+      frame.origin = sub([isle.x + isle.radiusX * rho * Math.cos(a), islandHeight(isle, rho) - 1, isle.z + isle.radiusZ * rho * Math.sin(a)], foot);
+      group.add(palmMesh(model, frame, mod(model.base[0] + frame.origin[2] + z0, TAU)));
+    }
+  }
+  return group;
+}
+
+// ---- What moves: z is measured from z0, to stay precise after a long trip -----------------------
+
+function addSailboats(s, z0, camZ, time) {
+  for (const pair of visiblePairs(camZ)) for (const side of [0, 1]) {
+    if (!hasSailboat(pair, side)) continue;
+    const isle = islandAt(pair, side);
+    const f = placed([isle.x + inward(side) * (isle.radiusX + 10), .2 + .3 * Math.sin(time * .9), isle.z - z0 - 12], inward(side) * .5);
+    const roll = .05 * Math.sin(time * .7), c = Math.cos(roll), n = Math.sin(roll);
+    s.frame = { ...f, x: add(mul(f.x, c), mul(f.y, n)), y: sub(mul(f.y, c), mul(f.x, n)) };
+    addSailboat(s, time);
+  }
+}
+
+// A flock of gulls crosses in front of the sun every now and then.
+function addBirds(s, z0, cam, time) {
+  const crossing = ((time + 34) % 44) / 24;
+  if (crossing > 1) return;
+  for (let i = -3; i <= 3; i++) {
+    const p = [cam.x + mix(-160, 210, crossing) - Math.abs(i) * 13 - i * 2, 52 + i * 5.5 + 2 * Math.sin(time * .8 + i), cam.z - z0 + 170 + i * 6];
+    const flap = Math.sin(time * 6.5 + i * 1.3), chord = [0, -1.5, 0];
+    for (const side of [-1, 1]) {
+      const elbow = add(p, [side * 3.2, 1.2 + 1.6 * flap, 0]), tip = add(p, [side * 6.5, .2 + 2.6 * flap, 0]);
+      s.quad(M.Black, SMOOTH, [p], [elbow], [add(elbow, chord)], [add(p, chord)]);
+      s.triangle(M.Black, SMOOTH, [elbow], [tip], [add(elbow, chord)]);
+    }
+  }
+}
+
+// ---- The camera --------------------------------------------------------------------------------
+
+const MIN_HEIGHT = .35, MAX_HEIGHT = 30, MAX_PITCH = 75, MAX_SPEED = 60;
+
+const newView = () => ({ x: 0, z: 0, yaw: 0, pitch: 0, height: 1.6, speed: 10, time: 0 });
+let view = newView();
+
+// Slide along the shore rather than go through an island.
+function keepOffLand(v) {
+  const MARGIN = 6, next = firstPairAfter(v.z);
+  for (let pair = Math.max(0, next - 1); pair <= next; pair++) for (const side of [0, 1]) {
+    const isle = islandAt(pair, side), dz = (v.z - isle.z) / (isle.radiusZ + MARGIN);
+    if (Math.abs(dz) >= 1) continue;
+    const shore = Math.abs(isle.x) - (isle.radiusX + MARGIN) * Math.sqrt(1 - dz * dz);
+    v.x = side ? Math.min(v.x, shore) : Math.max(v.x, -shore);
+  }
+}
+
+function advance(v, controls, dt) {
+  if (dt <= 0) return;
+  v.speed = clamp(v.speed + controls.throttle * dt * (4 + v.speed), 0, MAX_SPEED);
+  v.x = clamp(v.x + controls.strafe * dt * (3 + v.speed * .6), -110, 110);
+  keepOffLand(v);
+  v.time += dt;
+  v.z += v.speed * dt;
+}
+
+// ---- Music: a small synthesizer in the spirit of the C64 sound chip ------------------------------
+
+const music = (() => {
+  const RATE = 44100, DT = 1 / RATE, STEP = RATE * 60 / 100 / 4;  // 100 beats per minute, in sixteenth notes
+  // One chord per bar: Am F C G Am F Dm E.
+  const CHORDS = [[57, 60, 64], [53, 57, 60], [55, 60, 64], [55, 59, 62], [57, 60, 64], [53, 57, 60], [53, 57, 62], [52, 56, 59]];
+  const ROOTS = [33, 29, 36, 31, 33, 29, 38, 28];
+  const ARP = [0, 1, 2, 3, 2, 1, 2, 3, 0, 1, 2, 3, 2, 3, 2, 1];  // 3 = first note, an octave up
+  // Two melodies, one entry per eighth note: MIDI note, 0 = hold, -1 = silence.
+  const LEADS = [
+    [[76, 0, 0, 74, 72, 0, 69, 0], [72, 0, 0, 69, 65, 0, 69, 0], [67, 0, 0, 72, 76, 0, 0, 0], [74, 0, 0, 0, 0, 0, 71, -1],
+     [76, 0, 0, 79, 81, 0, 0, 0], [81, 0, 79, 0, 77, 0, 72, 0], [74, 0, 0, 77, 81, 0, 77, 0], [76, 0, 0, 0, 71, 0, -1, -1]],
+    [[72, 0, 76, 0, 81, 0, 0, 0], [81, 0, 79, 77, 0, 0, 72, 0], [79, 0, 76, 0, 72, 0, 0, 0], [71, 0, 74, 0, 79, 0, 0, -1],
+     [76, 0, 0, 72, 69, 0, 0, 0], [77, 0, 76, 72, 0, 0, 69, 0], [74, 0, 77, 0, 81, 0, 77, 0], [80, 0, 0, 0, 83, 0, -1, -1]]];
+  // What plays, four bars at a time: drums, bass, melody (0 = none), high arpeggio. It loops from the second line,
+  // and then lasts exactly one day of the scene.
+  const SONG = [[0, 0, 0, 0],
+                [1, 1, 0, 0], [1, 1, 1, 0], [1, 1, 1, 0], [1, 1, 1, 1], [1, 1, 1, 1], [0, 1, 0, 1], [0, 0, 0, 1], [1, 1, 0, 1],
+                [1, 1, 2, 0], [1, 1, 2, 0], [1, 1, 2, 1], [1, 1, 2, 1], [0, 1, 2, 0], [1, 1, 0, 0], [1, 1, 1, 1], [1, 1, 1, 1]];
+  const mixAt = bar => { const part = Math.floor(bar / 4); return SONG[part < SONG.length ? part : 1 + (part - 1) % (SONG.length - 1)]; };
+  const hertz = note => 440 * 2 ** ((note - 69) / 12);
+
+  // Rounds off the jumps of a waveform, which would otherwise ring as harsh aliasing.
+  const smoothJump = (phase, step) => {
+    if (phase < step) { const t = phase / step; return t + t - t * t - 1; }
+    if (phase > 1 - step) { const t = (phase - 1) / step; return t * t + t + t + 1; }
+    return 0;
+  };
+  const saw = (phase, step) => 2 * phase - 1 - smoothJump(phase, step);
+  const pulse = (phase, width, step) => (phase < width ? 1 : -1) + smoothJump(phase, step) - smoothJump(fract(phase + 1 - width), step) - (2 * width - 1);
+  const decay = (age, seconds) => Math.exp(-age * DT / seconds);
+
+  const voice = () => ({ phase: 0, freq: 0, level: 0, age: 0, held: false });
+  const turn = (v, freq = v.freq) => { v.phase = fract(v.phase + freq * DT); return freq * DT; };
+  const arp = voice(), bass = voice(), lead = voice(), kick = voice(), snare = voice(), pad = Array.from({ length: 9 }, voice);
+  const LONG_AGO = 1e9, ECHO = 32768, echo = [new Float32Array(ECHO), new Float32Array(ECHO)], padLow = [0, 0];
+  kick.age = snare.age = LONG_AGO;
+  let frame = 0, hatAge = LONG_AGO, noiseBits = 0x7FFFF8, hatLast = 0, bassLow = 0, bassBand = 0;
+
+  function step(index) {
+    const bar = Math.floor(index / 16), s = index % 16, at = bar % 8, chord = CHORDS[at], [drums, low, melody, high] = mixAt(bar);
+    arp.freq = hertz((ARP[s] === 3 ? chord[0] + 12 : chord[ARP[s]]) + (high ? 24 : 12));
+    arp.age = 0;
+    if (!s) pad.forEach((v, i) => { v.freq = hertz(chord[Math.floor(i / 3)]) * (1 + .004 * (i % 3 - 1)); });
+    bass.held = !!low;
+    if (low && s % 2 === 0) { bass.freq = hertz(ROOTS[at] + (s % 4 === 2 ? 12 : 0)); bass.age = 0; }
+    if (!melody) lead.held = false;
+    if (melody && s % 2 === 0) {
+      const note = LEADS[melody - 1][at][s / 2];
+      if (note < 0) lead.held = false;
+      if (note > 0) { lead.freq = hertz(note); lead.age = 0; lead.held = true; }
+    }
+    if (!drums) return;
+    if (s % 4 === 0) kick.age = kick.phase = 0;
+    if (s === 4 || s === 12 || (bar % 4 === 3 && s >= 13)) snare.age = 0;  // with a short fill every fourth bar
+    if (s % 4 === 2 || s === 15) hatAge = 0;
+  }
+
+  function render(left, right) {
+    for (let n = 0; n < left.length; n++, frame++) {
+      if (frame % STEP === 0) step(frame / STEP);
+      const t = (frame % (RATE * 600)) * DT;
+      // The noise generator of the chip: a 23-bit shift register.
+      noiseBits = ((noiseBits << 1) | (((noiseBits >> 22) ^ (noiseBits >> 17)) & 1)) & 0x7FFFFF;
+      const noise = (noiseBits & 0xFFFF) / 32768 - 1;
+      const duck = 1 - .45 * decay(kick.age, .09);  // everything ducks a little under the kick
+
+      let st = turn(arp);
+      const arpOut = pulse(arp.phase, .3 + .18 * Math.sin(t * .9), st) * decay(arp.age++, .09) * .16;
+
+      let padL = 0, padR = 0;
+      for (let i = 0; i < 9; i++) {
+        st = turn(pad[i]);
+        const v = saw(pad[i].phase, st);
+        padL += v * (i % 3 === 0 ? .9 : .4);
+        padR += v * (i % 3 === 2 ? .9 : .4);
+      }
+      const padCut = .05 + .035 * Math.sin(t * .35 - 1), padGain = .085 * duck * Math.min(1, t / 3);
+      padLow[0] += (padL - padLow[0]) * padCut;
+      padLow[1] += (padR - padLow[1]) * padCut;
+
+      // Bass: sawtooth and square through a resonant filter that closes on each note.
+      bass.level += ((bass.held ? 1 : 0) - bass.level) * .002;
+      st = turn(bass);
+      const bassIn = saw(bass.phase, st) * .6 + pulse(bass.phase, .5, st) * .4, cut = 2 * Math.sin(PI * (170 + 1500 * decay(bass.age, .1)) * DT);
+      bassLow += cut * bassBand;
+      bassBand += cut * (bassIn - bassLow - .7 * bassBand);
+      const bassOut = bassLow * bass.level * decay(bass.age++, .35) * .42 * duck;
+
+      // Lead: a pulse with vibrato that grows as the note holds.
+      lead.level += ((lead.held ? .55 + .45 * decay(lead.age, .25) : 0) - lead.level) * (lead.held ? .004 : .0006);
+      st = turn(lead, lead.freq * (1 + .006 * Math.min(1, lead.age++ * DT * 2.5) * Math.sin(t * 34)));
+      const leadOut = pulse(lead.phase, .5 + .3 * Math.sin(t * 1.7), st) * lead.level * .15;
+
+      turn(kick, 46 + 190 * decay(kick.age, .028));
+      const kickOut = Math.sin(TAU * kick.phase) * decay(kick.age++, .13) * .75;
+
+      // Snare: noise cut short, like the gated reverbs of the time.
+      const GATE = RATE * .16, gate = snare.age < GATE ? 1 : decay(snare.age - GATE, .012), snap = decay(snare.age++, .05);
+      turn(snare, 185);
+      const snareOut = (noise * .6 * (.35 + .65 * snap) + Math.sin(TAU * snare.phase) * snap * .5) * gate * .34;
+
+      const hatOut = (noise - hatLast) * decay(hatAge++, .022) * .06;
+      hatLast = noise;
+
+      // Echo bouncing from side to side, fed by the arpeggio and the lead.
+      const at = frame % ECHO, from = (frame - STEP * 3 + ECHO) % ECHO, echoL = echo[0][from], echoR = echo[1][from];
+      echo[0][at] = (arpOut + leadOut) * .55 + echoR * .42;
+      echo[1][at] = echoL * .8;
+
+      const middle = bassOut + leadOut + kickOut + snareOut;
+      left[n] = .8 * Math.tanh(1.1 * (middle + arpOut * 1.15 + hatOut * .7 + padLow[0] * padGain + echoL * .7));
+      right[n] = .8 * Math.tanh(1.1 * (middle + arpOut * .85 + hatOut * 1.2 + padLow[1] * padGain + echoR * .7));
+    }
+  }
+
+  const CHUNK = 1024;
+  let context = null, volume = null, origin = 0, on = false;
+  const now = () => (context.currentTime - origin) * RATE;  // the frame being heard
+  return {
+    get playing() { return on && context.state === 'running'; },
+    // Browsers refuse sound before the first click, touch or key.
+    play(wanted) {
+      on = wanted;
+      if (on && !context) {
+        context = new AudioContext({ sampleRate: RATE });
+        volume = context.createGain();
+        volume.gain.value = .7;
+        volume.connect(context.destination);
+      }
+      if (context) (on ? context.resume() : context.suspend()).catch(() => {});
+    },
+    // Keeps a little music ready ahead of time.
+    feed() {
+      if (!on || context.state !== 'running') return;
+      if (frame < now() + 600) origin = Math.ceil((context.currentTime + .06) * RATE - frame) / RATE;  // late, or first time
+      for (let i = 0; i < 12 && frame < now() + RATE * .35; i++) {
+        const buffer = context.createBuffer(2, CHUNK, RATE), source = context.createBufferSource(), at = origin + frame / RATE;
+        render(buffer.getChannelData(0), buffer.getChannelData(1));
+        source.buffer = buffer;
+        source.connect(volume);
+        source.start(at);
+      }
+    },
+  };
+})();
+
+// ---- Drawing -----------------------------------------------------------------------------------
+
+const canvas = document.getElementById('view');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
+renderer.setClearColor(0x000000, 0);
+renderer.sortObjects = false;
+
+const camera = new THREE.Camera();
+camera.matrixAutoUpdate = camera.matrixWorldAutoUpdate = false;
+
+const target = (options = {}) => new THREE.WebGLRenderTarget(4, 4, { depthBuffer: false, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, ...options });
+const smooth = { minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter };
+const back = target(), mirrored = target({ depthBuffer: true }), solid = target({ depthBuffer: true }), picture = target(smooth);
+U.uBack.value = back.texture;
+U.uMirrored.value = mirrored.texture;
+U.uSolid.value = solid.texture;
+
+const flat = { depthTest: false, depthWrite: false };
+const triangle = new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3));
+
+function starMesh() {
+  const stars = [], from = [], { White, LightBlue, Grey } = COLOR;
+  const star = (azimuth, row, color, id, dark) => { stars.push(azimuth, Math.trunc(row), color, id); from.push(dark); };
+  for (let i = 0; i < 340; i++) {
+    const tone = hash(3000 + i);
+    star(TAU * hash(1000 + i), -110 + 178 * hash(2000 + i), tone < .7 ? White : tone < .87 ? LightBlue : Grey, i, -1);
+  }
+  // Many more come out at night, down to the horizon.
+  for (let i = 0; i < 420; i++) star(TAU * hash(6000 + i), -110 + 235 * hash(7000 + i), hash(8000 + i) < .4 ? White : LightBlue, 700 + i, hash(5000 + i));
+  // Higher up, for tall screens.
+  for (let i = 0; i < 900; i++) star(TAU * hash(9000 + i), -111 - 320 * hash(10000 + i), hash(11000 + i) < .6 ? White : LightBlue, 1200 + i, i < 500 ? -1 : hash(12000 + i));
+  const geometry = new THREE.InstancedBufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 0, 0, 1, 1, 0, 0, 1, 0], 3));
+  geometry.setAttribute('aStar', new THREE.InstancedBufferAttribute(new Float32Array(stars), 4));
+  geometry.setAttribute('aFrom', new THREE.InstancedBufferAttribute(new Float32Array(from), 1));
+  geometry.instanceCount = from.length;
+  return meshOf(geometry, material(starVertex, starFragment, {}, flat));
+}
+
+const backdrop = new THREE.Scene();
+backdrop.add(meshOf(triangle, material(screenVertex, skyFragment, {}, flat)), starMesh(), meshOf(triangle, material(screenVertex, backdropFragment, {}, flat)));
+
+const world = new THREE.Scene(), isles = new THREE.Group(), pairs = new Map();
+const live = new LiveShape(3000, solidMaterial), dry = new LiveShape(600, solidMaterial);  // only "live" is reflected
+world.add(isles, live.mesh, dry.mesh);
+
+const passScene = new THREE.Scene(), passMesh = meshOf(triangle, null);
+passScene.add(passMesh);
+function pass(mat, to) {
+  passMesh.material = mat;
+  renderer.setRenderTarget(to);
+  renderer.render(passScene, camera);
+}
+const compose = material(screenVertex, composeFragment, {}, flat);
+
+// Crisp pixels: whole multiples keep every pixel the same size.
+const crisp = material(screenVertex, `
+uniform sampler2D uMap;
+uniform vec2 uOffset;
+uniform float uScale;
+out vec4 outColor;
+void main() { outColor = texelFetch(uMap, clamp(ivec2(floor((gl_FragCoord.xy - uOffset) / uScale)), ivec2(0), textureSize(uMap, 0) - 1), 0); }`,
+  { uMap: { value: picture.texture }, uOffset: { value: new THREE.Vector2() }, uScale: { value: 1 } }, flat);
+
+// Television: scanlines, a halo around bright areas, and the bulge of the tube.
+const sharp = target(smooth), blurs = [2, 4, 8, 16, 8].map(divider => ({ divider, target: target(smooth) }));
+const scanlines = material(screenVertex, `
+uniform sampler2D uMap;
+out vec4 outColor;
+const float kLine[4] = float[4](.588, .882, 1., 1.);  // from the bottom of a row to its top
+void main() { ivec2 p = ivec2(gl_FragCoord.xy); outColor = vec4(texelFetch(uMap, p / 4, 0).rgb * kLine[p.y & 3], 1); }`, { uMap: { value: picture.texture } }, flat);
+const shrink = material(screenVertex, `
+uniform sampler2D uMap;
+uniform vec2 uTo;
+out vec4 outColor;
+void main() { outColor = texture(uMap, gl_FragCoord.xy / uTo); }`, { uMap: { value: null }, uTo: { value: new THREE.Vector2() } }, flat);
+const tube = new THREE.Scene();
+tube.add(meshOf(new THREE.PlaneGeometry(2, 2, 24, 16), material(`
+out vec2 vMap;
+out float vDim;
+void main() {
+  vec2 p = position.xy, q = p * p;
+  float corner = (q.x + q.y) / 2.;
+  vDim = 1. - .4 * corner * corner;
+  vMap = uv;
+  gl_Position = vec4(p.x * (1. - .035 * q.y), p.y * (1. - .049 * q.x), 0, 1);
+}`, `
+uniform sampler2D uSharp, uBlur;
+in vec2 vMap;
+in float vDim;
+out vec4 outColor;
+void main() { outColor = vec4((texture(uSharp, vMap).rgb + .26 * texture(uBlur, vMap).rgb) * vDim, 1); }`,
+  { uSharp: { value: sharp.texture }, uBlur: { value: blurs[4].target.texture } }, flat)));
+
+let W = 0, H = 0, top_ = 0, zoom = 1, television = false;
+
+// Picks the size of the pixels: big ones, as long as the sun and a good part of the sea fit in the window.
+function resize() {
+  const ratio = devicePixelRatio || 1, w = Math.max(1, Math.round(innerWidth * ratio)), h = Math.max(1, Math.round(innerHeight * ratio));
+  zoom = Math.max(1, Math.floor(Math.min(w / (w < h ? 250 : 384), h / 190)));
+  W = Math.ceil(w / zoom / 4) * 4;
+  H = Math.ceil(h / zoom);
+  top_ = Math.round((H - 236) * (H > 400 ? .5 : .6));  // rows added above the original 236, or cut if negative
+  renderer.setSize(w, h, false);
+  back.setSize(W, H);
+  picture.setSize(W, H);
+  mirrored.setSize(W / 2, H);
+  solid.setSize(W / 2, H);
+  sharp.setSize(W * 4, H * 4);
+  for (const b of blurs) b.target.setSize(Math.max(1, Math.floor(W / b.divider)), Math.max(1, Math.floor(H / b.divider)));
+  U.uSize.value.set(W, H);
+  U.uTop.value = top_;
+  crisp.uniforms.uScale.value = zoom;
+  crisp.uniforms.uOffset.value.set(Math.floor((w - W * zoom) / 2), Math.floor((h - H * zoom) / 2));
+}
+
+function updatePairs(z) {
+  const wanted = visiblePairs(z);
+  for (const pair of wanted) if (!pairs.has(pair)) { const group = buildPair(pair); pairs.set(pair, group); isles.add(group); }
+  for (const [pair, group] of pairs) if (!wanted.includes(pair)) {
+    group.traverse(o => { if (o.userData.owned) o.geometry.dispose(); });
+    isles.remove(group);
+    pairs.delete(pair);
+  }
+}
+
+function draw() {
+  const cam = { ...view, y: view.height }, time = view.time, day = daylight(time), z0 = Math.floor(cam.z);
+  updatePairs(cam.z);
+
+  live.clear(); dry.clear();
+  addSailboats(live, z0, cam.z, time);
+  addBirds(dry, z0, cam, time);
+  for (const shape of [live, dry]) shape.upload(z0);
+
+  // Double the cells of the grid each time the camera gets about twice as high, or it would turn to noise.
+  const lod = 2 ** Math.max(0, Math.floor(Math.log2(cam.y) + .4)), cellX = .93 * lod, cellZ = 1.86 * lod, ripple = .83 * lod;
+  const rippleAt = (cam.z - 3.52) / ripple + time * .45, horizon = HORIZON + cam.pitch;
+  const values = {
+    uTime: time, uYaw: cam.yaw, uCamY: cam.y, uShift: Math.round(cam.pitch), uHorizon: horizon, uNight: day.night,
+    uSunDrop: day.sunDrop, uMoonRise: day.moonRise, uCity: day.city, uRippleId: Math.floor(rippleAt), uRippleAt: fract(rippleAt),
+  };
+  for (const name in values) U[name].value = values[name];
+  U.uCell.value.set(cellX, cellZ, ripple);
+  U.uSwell.value = Math.min(.7, .27 * cam.y);
+  U.uWaves.value.fromArray(WAVES.map(([x, z, speed]) => mod(x * cam.x + z * cam.z + speed * time, TAU)));
+  U.uGrid.value.set(mod(cam.x, cellX), mod(cam.z - 1.19, cellZ));
+
+  const c = Math.cos(cam.yaw), s = Math.sin(cam.yaw), near = 1, far = 4000;
+  camera.matrixWorldInverse.set(c, 0, -s, s * cam.z - c * cam.x, 0, 1, 0, -cam.y, -s, 0, -c, s * cam.x + c * cam.z, 0, 0, 0, 1);
+  // The horizon moves up and down instead of tilting the camera, so that raster bars stay horizontal.
+  camera.projectionMatrix.set(2 * FOCAL / W, 0, 0, 0, 0, 2 * FOCAL / H, 2 * (top_ + horizon) / H - 1, 0,
+                              0, 0, -(far + near) / (far - near), -2 * far * near / (far - near), 0, 0, -1, 0);
+
+  renderer.setRenderTarget(back);
+  renderer.render(backdrop, camera);
+  U.uMirror.value = true;
+  dry.mesh.visible = false;
+  renderer.setRenderTarget(mirrored);
+  renderer.render(world, camera);
+  U.uMirror.value = false;
+  dry.mesh.visible = true;
+  renderer.setRenderTarget(solid);
+  renderer.render(world, camera);
+  pass(compose, picture);
+
+  if (!television) return pass(crisp, null);
+  pass(scanlines, sharp);
+  let from = picture;
+  for (const { target: to } of blurs) {
+    shrink.uniforms.uMap.value = from.texture;
+    shrink.uniforms.uTo.value.set(to.width, to.height);
+    pass(shrink, to);
+    from = to;
+  }
+  renderer.setRenderTarget(null);
+  renderer.render(tube, camera);
+}
+
+// ---- Controls ----------------------------------------------------------------------------------
+
+// The only things on the page are the scene and its keys: arrows to move, R restart, C television,
+// M music, space pause, F full screen. The mouse looks around, the wheel changes the height.
+// On a touch screen, one finger steers; two fingers look around and pinch for the height.
+
+let waiting = matchMedia('(prefers-reduced-motion: reduce)').matches;  // then nothing moves before the first click
+let paused = waiting, wantMusic = true;
+const setMusic = wanted => { wantMusic = wanted; music.play(wanted && !paused && !document.hidden); };
+const setPaused = wanted => { paused = wanted; setMusic(wantMusic); };
+function wakeUp() {
+  if (waiting) paused = waiting = false;
+  if (wantMusic && !music.playing) setMusic(true);
+}
+for (const type of ['click', 'touchend']) addEventListener(type, wakeUp);
+
+const KEYS = {
+  r: () => { view = newView(); },
+  c: () => { television = !television; },
+  m: () => setMusic(!wantMusic),
+  ' ': () => setPaused(!paused),
+  f: () => { (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen()).catch(() => {}); },
+};
+const held = new Set(), finger = { throttle: 0, strafe: 0 };
+const axis = (plus, minus) => held.has(plus) - held.has(minus);
+const controls = () => ({ throttle: axis('ArrowUp', 'ArrowDown') || finger.throttle, strafe: axis('ArrowRight', 'ArrowLeft') || finger.strafe });
+addEventListener('keydown', e => {
+  if (e.metaKey || e.ctrlKey || e.altKey || e.key === 'Escape') return;
+  const action = KEYS[e.key.toLowerCase()], first = waiting;
+  wakeUp();
+  if (e.key.startsWith('Arrow')) held.add(e.key);
+  else if (!action) return;
+  else if (!e.repeat && !(first && e.key === ' ')) action();
+  e.preventDefault();
+});
+addEventListener('keyup', e => held.delete(e.key));
+addEventListener('blur', () => held.clear());
+
+const pointers = new Map();  // where each one went down, and where it is now
+const lean = (distance, dead) => Math.abs(distance) < dead ? 0 : clamp(distance / 70, -1, 1);
+const spread = () => { const [a, b] = [...pointers.values()]; return Math.hypot(a.x - b.x, a.y - b.y); };
+const setHeight = factor => { view.height = clamp(view.height * factor, MIN_HEIGHT, MAX_HEIGHT); };
+function restartFingers() {
+  finger.throttle = finger.strafe = 0;
+  for (const p of pointers.values()) { p.x0 = p.x; p.y0 = p.y; }
+}
+canvas.onpointerdown = e => {
+  canvas.setPointerCapture(e.pointerId);
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  restartFingers();
+};
+canvas.onpointermove = e => {
+  const p = pointers.get(e.pointerId);
+  if (!p) return;
+  const pinch = pointers.size === 2 ? spread() : 0, scale = (devicePixelRatio || 1) / zoom / pointers.size;
+  const dx = (e.clientX - p.x) * scale, dy = (e.clientY - p.y) * scale;
+  p.x = e.clientX;
+  p.y = e.clientY;
+  if (e.pointerType === 'touch' && pointers.size === 1) {
+    finger.strafe = lean(p.x - p.x0, 10);
+    finger.throttle = -lean(p.y - p.y0, 28);
+    return;
+  }
+  if (pinch) setHeight(pinch / Math.max(1, spread()));
+  if (!dx && !dy) return;
+  view.yaw = wrapAngle(view.yaw - dx / FOCAL);
+  view.pitch = clamp(view.pitch + dy, -MAX_PITCH, MAX_PITCH);
+};
+canvas.onpointerup = canvas.onpointercancel = e => {
+  pointers.delete(e.pointerId);
+  restartFingers();
+};
+canvas.oncontextmenu = e => e.preventDefault();
+canvas.addEventListener('wheel', e => { e.preventDefault(); setHeight(Math.exp(clamp(-e.deltaY, -60, 60) * .0015)); }, { passive: false });
+document.addEventListener('visibilitychange', () => { if (music.playing || !document.hidden) setMusic(wantMusic); });
+addEventListener('resize', resize);
+
+// ---- Go ----------------------------------------------------------------------------------------
+
+let last = 0;
+function loop(now) {
+  const dt = Math.min(.1, (now - last) / 1000);
+  last = now;
+  if (!paused) {
+    advance(view, controls(), dt);
+    music.feed();
+  }
+  draw();
+}
+resize();
+renderer.setAnimationLoop(loop);
+</script>
+</body>
+</html>

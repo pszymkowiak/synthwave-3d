@@ -1,0 +1,13 @@
+# synthwave-3d
+
+Une scène synthwave façon Commodore 64, refaite à partir d'une image vue en ligne. C'était un test de Claude Opus 5.6, qui a écrit le code.
+
+![La version C64 dans VICE](platforms/c64/screenshot.png)
+
+Les versions, avec un dossier par machine ancienne dans `platforms/` :
+
+- `src/` : C++ et SDL3. `cmake -B build && cmake --build build`, puis `./build/synthwave`
+- `web/` : three.js, un seul fichier. Ouvrir `web/index.html`
+- `platforms/c64/` : assembleur 6502, pour un C64 PAL. `x64sc -autostart platforms/c64/synthwave.prg` dans VICE
+
+Pour reconstruire la version C64 : `make -C platforms/c64`, avec `ltk` et `64tass`.
